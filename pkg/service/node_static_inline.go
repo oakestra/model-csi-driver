@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -15,15 +14,43 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volumeName, targetPath, reference string, excludeModelWeights bool, excludeFilePatterns []string) (*csi.NodePublishVolumeResponse, error) {
+func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volumeName, targetPath, reference string, excludeModelWeights bool, excludeFilePatterns []string, asyncMount bool) (*csi.NodePublishVolumeResponse, error) {
 	modelDir := s.cfg.Get().GetModelDir(volumeName)
 
 	startedAt := time.Now()
-	if err := s.worker.PullModel(ctx, true, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns); err != nil {
+	var err error
+	if asyncMount {
+		err = s.worker.PullModelDetached(ctx, volumeName, reference, modelDir, excludeModelWeights, excludeFilePatterns)
+	} else {
+		err = s.worker.PullModel(ctx, true, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns)
+	}
+	if errors.Is(err, ErrPullInProgress) {
+		// kubelet doesn't treat Aborted as final: it keeps retrying, and still
+		// calls unpublish if the pod is deleted, which cancels the pull.
+		return nil, status.Error(codes.Aborted, err.Error())
+	}
+	if err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrap(err, "pull model").Error())
 	}
 	duration := time.Since(startedAt)
 	logger.WithContext(ctx).Infof("pulled model: %s %s", reference, duration)
+
+	// Several requests can be waiting on the same pull. Without the lock and
+	// re-check each would stack another bind mount, and unpublish removes one.
+	mountKey := "mount-" + targetPath
+	if err := s.worker.kmutex.Lock(ctx, mountKey); err != nil {
+		return nil, status.Error(codes.Aborted, errors.Wrapf(err, "lock target path %s", targetPath).Error())
+	}
+	defer s.worker.kmutex.Unlock(mountKey)
+
+	isMounted, err := mounter.IsMounted(ctx, targetPath)
+	if err != nil {
+		return nil, status.Error(codes.Internal, errors.Wrap(err, "check if target path is mounted").Error())
+	}
+	if isMounted {
+		logger.WithContext(ctx).Info("target path was mounted by a concurrent request")
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
 
 	if err := mounter.Mount(
 		ctx,
@@ -58,8 +85,9 @@ func (s *Service) nodeUnPublishVolumeStaticInlineVolume(ctx context.Context, vol
 		}
 	}
 
-	sourceVolumeDir := s.cfg.Get().GetVolumeDir(volumeName)
-	if err := os.RemoveAll(sourceVolumeDir); err != nil {
+	// Goes through DeleteModel so a still running async pull is canceled
+	// before the dir is removed.
+	if err := s.worker.DeleteModel(ctx, true, volumeName, ""); err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "remove static inline volume dir").Error())
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/modelpack/modctl/pkg/backend"
+	"github.com/modelpack/model-csi-driver/pkg/config"
 	"github.com/modelpack/model-csi-driver/pkg/config/auth"
 	"github.com/pkg/errors"
 )
@@ -13,19 +14,21 @@ func (s *Service) GetArtifact(ctx context.Context, reference string) (*backend.I
 	if err != nil {
 		return nil, errors.Wrapf(err, "get auth for model: %s", reference)
 	}
-	plainHTTP := keyChain.ServerScheme == "http"
 
 	b, err := backend.New("")
 	if err != nil {
 		return nil, errors.Wrap(err, "create modctl backend")
 	}
 
-	modelArtifact := NewModelArtifact(b, reference, plainHTTP)
+	var pullCfg *config.PullConfig
+	if s.cfg != nil {
+		pullCfg = &s.cfg.Get().PullConfig
+	}
 
-	artifact, err := modelArtifact.Inspect(ctx, reference)
+	modelArtifact, err := resolveModelArtifact(ctx, b, keyChain, pullCfg, reference)
 	if err != nil {
 		return nil, err
 	}
 
-	return artifact, nil
+	return modelArtifact.Artifact(ctx)
 }

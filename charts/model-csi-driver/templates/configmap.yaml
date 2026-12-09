@@ -8,7 +8,11 @@ data:
     service_name: {{ .Values.config.serviceName }}
     root_dir: {{ .Values.config.rootDir }}
     csi_endpoint: unix:///csi/csi.sock
-    {{- with .Values.config.pullConfig }}
+    {{- $pullConfig := deepCopy (.Values.config.pullConfig | default dict) }}
+    {{- with .Values.config.registryConfigPath }}
+    {{- $_ := set $pullConfig "registry_config_path" . }}
+    {{- end }}
+    {{- with $pullConfig }}
     pull_config:
       {{- toYaml . | nindent 6 }}
     {{- end }}

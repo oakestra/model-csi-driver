@@ -111,8 +111,17 @@ func (s *Service) nodePublishVolume(
 			}
 		}
 
-		logger.WithContext(ctx).Infof("publishing static inline volume: %s", staticInlineModelReference)
-		resp, err := s.nodePublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, staticInlineModelReference, excludeModelWeights, excludeFilePatterns)
+		asyncMount := false
+		if asyncMountParam := strings.TrimSpace(volumeAttributes[s.cfg.Get().ParameterKeyAsyncMount()]); asyncMountParam != "" {
+			var err error
+			asyncMount, err = strconv.ParseBool(asyncMountParam)
+			if err != nil {
+				return nil, isStaticVolume, status.Errorf(codes.InvalidArgument, "invalid parameter:%s: %v", s.cfg.Get().ParameterKeyAsyncMount(), err)
+			}
+		}
+
+		logger.WithContext(ctx).Infof("publishing static inline volume: %s (async mount: %v)", staticInlineModelReference, asyncMount)
+		resp, err := s.nodePublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, staticInlineModelReference, excludeModelWeights, excludeFilePatterns, asyncMount)
 		return resp, isStaticVolume, err
 	}
 
@@ -189,7 +198,10 @@ func (s *Service) nodeUnpublishVolume(
 
 	statusPath := filepath.Join(s.cfg.Get().GetVolumeDir(volumeID), "status.json")
 	volumeStatus, err := s.sm.Get(statusPath)
-	if err == nil && volumeStatus != nil && volumeStatus.Inline {
+	// Dynamic root mounts never set a reference at the volume root, so this
+	// also catches inline volumes whose pull is still running (Inline is only
+	// set after the bind mount) and lets unpublish cancel that pull.
+	if err == nil && volumeStatus != nil && (volumeStatus.Inline || volumeStatus.Reference != "") {
 		logger.WithContext(ctx).Infof("unpublishing static inline volume: %s", volumeStatus.Reference)
 		resp, err := s.nodeUnPublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, isMounted)
 		return resp, isStaticVolume, err

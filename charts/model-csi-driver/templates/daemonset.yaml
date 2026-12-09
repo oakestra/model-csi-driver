@@ -129,6 +129,11 @@ spec:
             - mountPath: /root/.docker
               name: docker-config-dir
               readOnly: true
+            {{- with .Values.config.registryConfigPath }}
+            - mountPath: {{ . }}
+              name: registry-config-dir
+              readOnly: true
+            {{- end }}
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -157,6 +162,12 @@ spec:
           configMap:
             defaultMode: 420
             name: {{ include "model-csi-driver.fullname" . }}-docker-config
+        {{- with .Values.config.registryConfigPath }}
+        - name: registry-config-dir
+          hostPath:
+            path: {{ . }}
+            type: DirectoryOrCreate
+        {{- end }}
       tolerations:
         {{- toYaml .Values.tolerations | nindent 8 }}
       nodeSelector:

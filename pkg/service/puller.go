@@ -44,14 +44,19 @@ func (p *puller) Pull(ctx context.Context, reference, targetDir string, excludeM
 	if err != nil {
 		return errors.Wrapf(err, "get auth for model: %s", reference)
 	}
-	plainHTTP := keyChain.ServerScheme == "http"
 
 	b, err := backend.New("")
 	if err != nil {
 		return errors.Wrap(err, "create modctl backend")
 	}
 
-	modelArtifact := NewModelArtifact(b, reference, plainHTTP)
+	modelArtifact, err := resolveModelArtifact(ctx, b, keyChain, p.pullCfg, reference)
+	if err != nil {
+		return err
+	}
+	// From here on pull what was resolved, which may be a mirror's reference.
+	reference = modelArtifact.Reference
+	plainHTTP := modelArtifact.plainHTTP
 
 	if p.diskQuotaChecker != nil {
 		if err := p.diskQuotaChecker.Check(ctx, modelArtifact, excludeModelWeights, excludeFilePatterns); err != nil {

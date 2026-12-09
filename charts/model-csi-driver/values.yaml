@@ -8,6 +8,11 @@ config:
   # Root working directory for model storage and metadata,
   # must be writable and have enough disk space
   rootDir: /var/lib/model-csi
+  # Containerd-style registry hosts directory on the node (hosts.toml per
+  # registry, see https://github.com/containerd/containerd/blob/main/docs/hosts.md).
+  # When set, it is mounted read-only into the driver and used to find mirrors,
+  # e.g. /etc/containerd/certs.d
+  registryConfigPath: ""
   registryAuths:
     # registry.example.com:
     #   auth: dXNlcm5hbWU6cGFzc3dvcmQ=
@@ -29,6 +34,16 @@ config:
   #
   #   # Timeout in seconds for pulling a single layer.
   #   pull_layer_timeout_in_seconds: 300
+  #
+  #   # Mirrors tried in order before the registry itself, keyed by registry
+  #   # host. The URL path is a repository prefix, e.g. a Harbor proxy cache
+  #   # project. Credentials for a mirror go into registryAuths under its host.
+  #   # Takes precedence over registryConfigPath for the listed registries.
+  #   mirrors:
+  #     docker.io:
+  #       - https://harbor.example.com/dockerhub-proxy
+  #     ghcr.io:
+  #       - https://harbor.example.com/ghcr-proxy
 
 namespace: model-csi
 
