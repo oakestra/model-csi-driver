@@ -103,6 +103,10 @@ func (cfg *RawConfig) ParameterKeyExcludeFilePatterns() string {
 	return cfg.ServiceName + "/exclude-file-patterns"
 }
 
+func (cfg *RawConfig) ParameterKeyAsyncMount() string {
+	return cfg.ServiceName + "/async-mount"
+}
+
 // /var/lib/dragonfly/model-csi/volumes
 func (cfg *RawConfig) GetVolumesDir() string {
 	return filepath.Join(cfg.RootDir, "volumes")

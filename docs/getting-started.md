@@ -90,6 +90,22 @@ spec:
         model.csi.modelpack.org/reference: "registry.example.com/models/qwen3-0.6b:latest"
 ```
 
+### Large Models
+
+kubelet gives each volume mount 2 minutes. If a model takes longer than that to download, the pull gets canceled on every attempt and the pod never starts. Set `async-mount` to keep pulling past that timeout:
+
+```yaml
+  volumes:
+  - name: model-volume
+    csi:
+      driver: model.csi.modelpack.org
+      volumeAttributes:
+        model.csi.modelpack.org/reference: "registry.example.com/models/qwen3-32b:latest"
+        model.csi.modelpack.org/async-mount: "true"
+```
+
+The pod stays in `ContainerCreating` until the download is done and the volume is only mounted after that, so the container never sees a partial model. Until then you'll see `FailedMount` events with `model pull still in progress`, that's fine. Deleting the pod cancels the pull.
+
 ## Troubleshooting
 
 ### Pod stuck in Pending or ContainerCreating
