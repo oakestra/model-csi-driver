@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dustin/go-humanize"
+	"github.com/modelpack/model-csi-driver/pkg/config/mirror"
 	"github.com/modelpack/model-csi-driver/pkg/logger"
 	"github.com/pkg/errors"
 	"gopkg.in/yaml.v2"
@@ -65,6 +66,12 @@ type PullConfig struct {
 	DragonflyEndpoint         string `yaml:"dragonfly_endpoint"`
 	Concurrency               uint   `yaml:"concurrency"`
 	PullLayerTimeoutInSeconds uint   `yaml:"pull_layer_timeout_in_seconds"`
+	// Mirrors maps a registry host (e.g. docker.io) to endpoints tried in
+	// order before the registry itself, e.g. https://harbor.example.com/proxy.
+	Mirrors map[string][]string `yaml:"mirrors"`
+	// RegistryConfigPath is a containerd-style hosts directory, usually
+	// /etc/containerd/certs.d, consulted for registries without Mirrors.
+	RegistryConfigPath string `yaml:"registry_config_path"`
 }
 
 func (cfg *RawConfig) ParameterKeyType() string {
@@ -225,12 +232,33 @@ func parse(path string) (*RawConfig, error) {
 			}
 		}
 
+		if err := validateMirrors(cfg.PullConfig.Mirrors); err != nil {
+			return nil, err
+		}
+
 		if cfg.PullConfig.Concurrency == 0 {
 			cfg.PullConfig.Concurrency = 5
 		}
 	}
 
 	return &cfg, nil
+}
+
+func validateMirrors(mirrors map[string][]string) error {
+	registries := map[string]string{}
+	for host, endpoints := range mirrors {
+		registry := mirror.NormalizeRegistry(host)
+		if other, ok := registries[registry]; ok {
+			return errors.Errorf("pull_config.mirrors: %q and %q refer to the same registry", other, host)
+		}
+		registries[registry] = host
+		for _, endpoint := range endpoints {
+			if _, err := mirror.ParseEndpoint(endpoint); err != nil {
+				return errors.Wrapf(err, "pull_config.mirrors[%s]", host)
+			}
+		}
+	}
+	return nil
 }
 
 type Config struct {
