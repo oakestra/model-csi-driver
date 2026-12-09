@@ -144,16 +144,19 @@ func (s *Service) NodePublishVolume(
 	logger.WithContext(ctx).Infof("publishing node volume")
 	start := time.Now()
 	resp, isStaticVolume, err := s.nodePublishVolume(ctx, req)
+	// Aborted only means the async pull is still running, kubelet retries.
+	if status.Code(err) != codes.Aborted {
+		if isStaticVolume {
+			metrics.NodeOpObserve("publish_volume", start, err)
+		} else {
+			metrics.NodeOpObserve("publish_dynamic_volume", start, err)
+		}
+	}
 	if err != nil {
 		span.SetStatus(otelCodes.Error, "failed to publish node volume")
 		span.RecordError(err)
 		logger.WithContext(ctx).Errorf("failed to publish node volume: %v", err)
 		return nil, err
-	}
-	if isStaticVolume {
-		metrics.NodeOpObserve("publish_volume", start, err)
-	} else {
-		metrics.NodeOpObserve("publish_dynamic_volume", start, err)
 	}
 	logger.WithContext(ctx).Infof("published node volume")
 

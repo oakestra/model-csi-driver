@@ -24,6 +24,11 @@ func getUsedSize(path string) (int64, error) {
 
 	err := filepath.Walk(path, func(fname string, info os.FileInfo, err error) error {
 		if err != nil {
+			// Other volumes get deleted while we walk. Skip what is gone,
+			// otherwise an unrelated pull fails its quota check.
+			if fname != path && os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
