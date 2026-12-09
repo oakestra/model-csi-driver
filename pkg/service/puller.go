@@ -99,6 +99,12 @@ func (p *puller) Pull(ctx context.Context, reference, targetDir string, excludeM
 		reference, strings.Join(patterns, ", "), len(patterns), total,
 	)
 	p.hook.SetTotal(len(patterns))
+	// The manifest still lists the excluded layers, so the total would be too high.
+	if totalBytes, err := modelArtifact.GetSize(ctx, excludeModelWeights, excludeFilePatterns); err == nil {
+		p.hook.SetTotalBytes(totalBytes)
+	} else {
+		logger.WithContext(ctx).WithError(err).Warnf("failed to get fetch size, progress bytes will be inaccurate: %s", reference)
+	}
 
 	fetchConfig := modctlConfig.NewFetch()
 	fetchConfig.Concurrency = int(p.pullCfg.Concurrency)

@@ -3,7 +3,11 @@ package status
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,18 +62,23 @@ func (hm *HookManager) Delete(key string) {
 }
 
 type Hook struct {
-	ctx      context.Context
-	mutex    sync.RWMutex
-	manifest *ocispec.Manifest
-	total    int
-	pulled   atomic.Uint32
-	progress map[digest.Digest]*ProgressItem
+	ctx        context.Context
+	mutex      sync.RWMutex
+	manifest   *ocispec.Manifest
+	outputDir  string
+	total      int
+	totalBytes int64
+	pulled     atomic.Uint32
+	progress   map[digest.Digest]*ProgressItem
 }
 
-func NewHook(ctx context.Context) *Hook {
+// outputDir is where layers get extracted. Leave it empty to skip sampling
+// in-flight bytes.
+func NewHook(ctx context.Context, outputDir string) *Hook {
 	return &Hook{
-		ctx:      ctx,
-		progress: make(map[digest.Digest]*ProgressItem),
+		ctx:       ctx,
+		outputDir: outputDir,
+		progress:  make(map[digest.Digest]*ProgressItem),
 	}
 }
 
@@ -97,11 +106,42 @@ func (h *Hook) getTotal() int {
 	return 0
 }
 
+func (h *Hook) getTotalBytes() int64 {
+	if h.totalBytes > 0 {
+		return h.totalBytes
+	}
+
+	if h.manifest == nil {
+		return 0
+	}
+
+	// Items are keyed by digest, so count shared blobs once here too.
+	seen := make(map[digest.Digest]bool, len(h.manifest.Layers))
+	var total int64
+	for _, layer := range h.manifest.Layers {
+		if seen[layer.Digest] {
+			continue
+		}
+		seen[layer.Digest] = true
+		total += layer.Size
+	}
+
+	return total
+}
+
 func (h *Hook) SetTotal(total int) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
 	h.total = total
+}
+
+// SetTotalBytes overrides the manifest-based total for partial fetches.
+func (h *Hook) SetTotalBytes(totalBytes int64) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	h.totalBytes = totalBytes
 }
 
 func (h *Hook) BeforePullLayer(desc ocispec.Descriptor, manifest ocispec.Manifest) {
@@ -131,7 +171,6 @@ func (h *Hook) BeforePullLayer(desc ocispec.Descriptor, manifest ocispec.Manifes
 		Size:       desc.Size,
 		StartedAt:  time.Now(),
 		FinishedAt: nil,
-		Error:      nil,
 		Span:       span,
 	}
 }
@@ -162,7 +201,10 @@ func (h *Hook) AfterPullLayer(desc ocispec.Descriptor, err error) {
 	}
 
 	progress.FinishedAt = finishedAt
-	progress.Error = err
+	progress.Error = ""
+	if err != nil {
+		progress.Error = err.Error()
+	}
 
 	if err != nil {
 		progress.Span.SetStatus(otelCodes.Error, "failed to pull layer")
@@ -171,8 +213,8 @@ func (h *Hook) AfterPullLayer(desc ocispec.Descriptor, err error) {
 	progress.Span.End()
 }
 
-func (h *Hook) getProgress() Progress {
-	items := []ProgressItem{}
+func (h *Hook) snapshot() Progress {
+	items := make([]ProgressItem, 0, len(h.progress))
 	for _, item := range h.progress {
 		items = append(items, *item)
 	}
@@ -184,17 +226,85 @@ func (h *Hook) getProgress() Progress {
 		return items[i].StartedAt.Before(items[j].StartedAt)
 	})
 
-	total := h.getTotal()
-
 	return Progress{
-		Total: total,
-		Items: items,
+		Total:      h.getTotal(),
+		TotalBytes: h.getTotalBytes(),
+		Items:      items,
 	}
 }
 
+// modctl only tells us when a layer starts and ends, so for running layers we
+// stat the file being written. Doing it here, on read, keeps the pull path
+// free of extra disk I/O. Stat outside the lock so a slow disk can't block
+// the pull hooks.
 func (h *Hook) GetProgress() Progress {
 	h.mutex.RLock()
-	defer h.mutex.RUnlock()
+	progress := h.snapshot()
+	outputDir := h.outputDir
+	h.mutex.RUnlock()
 
-	return h.getProgress()
+	for idx := range progress.Items {
+		item := &progress.Items[idx]
+		switch {
+		case item.FinishedAt != nil:
+			item.DownloadedBytes = item.Size
+			progress.Finished++
+		case item.Error == "" && outputDir != "":
+			item.DownloadedBytes = min(bytesOnDisk(outputDir, item.Path), item.Size)
+		}
+		progress.DownloadedBytes += item.DownloadedBytes
+	}
+
+	return progress
+}
+
+// Raw layers land directly at their annotated path, tar layers get unpacked
+// there, and the Dragonfly backend downloads tars to "<path>.tar" first.
+// Errors just mean 0, it's an estimate anyway.
+func bytesOnDisk(outputDir, relPath string) int64 {
+	if relPath == "" {
+		return 0
+	}
+
+	path := filepath.Join(outputDir, relPath)
+	// Path comes from an annotation, don't trust it to stay inside outputDir.
+	// "." would walk the whole model dir.
+	rel, err := filepath.Rel(outputDir, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return 0
+	}
+
+	for _, candidate := range []string{path, path + ".tar"} {
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			continue
+		}
+		if info.Mode().IsRegular() {
+			return info.Size()
+		}
+		if info.IsDir() {
+			return dirSize(candidate)
+		}
+		return 0
+	}
+
+	return 0
+}
+
+func dirSize(dir string) int64 {
+	var size int64
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			// Files can disappear mid-extract.
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		if info, err := entry.Info(); err == nil {
+			size += info.Size()
+		}
+		return nil
+	})
+	return size
 }

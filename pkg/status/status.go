@@ -2,12 +2,14 @@ package status
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel/trace"
@@ -37,15 +39,24 @@ type ProgressItem struct {
 	Size      int64         `json:"size"`
 	StartedAt time.Time     `json:"started_at"`
 
+	// Exact once finished, otherwise sampled from disk.
+	DownloadedBytes int64 `json:"downloaded_bytes"`
+
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
-	Error      error      `json:"error,omitempty"`
+	// Not an error: those marshal to "{}" and break unmarshaling on clients.
+	Error string `json:"error,omitempty"`
 
 	Span trace.Span `json:"-"`
 }
 
 type Progress struct {
-	Total int            `json:"total"`
-	Items []ProgressItem `json:"items"`
+	// Layer counts.
+	Total    int `json:"total"`
+	Finished int `json:"finished"`
+	// 0 until the manifest is known.
+	TotalBytes      int64          `json:"total_bytes"`
+	DownloadedBytes int64          `json:"downloaded_bytes"`
+	Items           []ProgressItem `json:"items"`
 }
 
 func (p *Progress) String() (string, error) {
@@ -54,6 +65,24 @@ func (p *Progress) String() (string, error) {
 		return "", errors.Wrap(err, "marshal progress")
 	}
 	return string(progressBytes), nil
+}
+
+// Summary formats progress like "42% (4.2 GB / 10 GB, 3/7 layers)".
+func (p *Progress) Summary() string {
+	if p.TotalBytes <= 0 {
+		if p.Total <= 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%d/%d layers", p.Finished, p.Total)
+	}
+
+	downloaded := min(p.DownloadedBytes, p.TotalBytes)
+	percent := downloaded * 100 / p.TotalBytes
+
+	return fmt.Sprintf(
+		"%d%% (%s / %s, %d/%d layers)",
+		percent, humanize.Bytes(uint64(downloaded)), humanize.Bytes(uint64(p.TotalBytes)), p.Finished, p.Total,
+	)
 }
 
 type Status struct {
