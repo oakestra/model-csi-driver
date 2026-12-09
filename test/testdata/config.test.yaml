@@ -23,6 +23,13 @@ pull_config:
   # Per-layer download timeout in seconds, use 0 value to disable timeout.
   pull_layer_timeout_in_seconds: 300
   # dragonfly_endpoint: unix:///var/run/dragonfly/dfdaemon.sock
+  # Containerd-style hosts directory used to find registry mirrors.
+  # registry_config_path: /etc/containerd/certs.d
+  # Mirrors tried in order before the registry itself; the URL path is a
+  # repository prefix (e.g. a Harbor proxy cache project).
+  # mirrors:
+  #   docker.io:
+  #     - https://harbor.example.com/dockerhub-proxy
 
 features:
   # Enable checks if there is enough disk quota to mount the model.

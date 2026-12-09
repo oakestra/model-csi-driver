@@ -58,6 +58,70 @@ helm upgrade --install model-csi-driver \
 kubectl get pods -n model-csi
 ```
 
+### Registry Mirrors
+
+Models can be pulled through a registry mirror or pull-through cache such as a
+Harbor proxy cache project. For each pull the driver tries the mirrors of the
+model's registry in order. It uses the first one that can resolve the model's
+manifest. If none can, it falls back to the registry itself.
+
+Mirrors can be listed in the driver config:
+
+```yaml
+# values-custom.yaml
+config:
+  pullConfig:
+    mirrors:
+      # Registry host as it appears in the model reference
+      # (Docker Hub is docker.io).
+      docker.io:
+        # The URL path is a repository prefix, so
+        # docker.io/library/model:v1 is pulled as
+        # harbor.example.com/dockerhub-proxy/library/model:v1
+        - https://harbor.example.com/dockerhub-proxy
+      ghcr.io:
+        - http://10.0.0.10:5000
+  registryAuths:
+    # Credentials for a mirror are looked up under the mirror's host.
+    harbor.example.com:
+      auth: dXNlcm5hbWU6cGFzc3dvcmQ=
+```
+
+The driver can also read the mirror configuration containerd already uses on
+the node. Set `registryConfigPath` and the chart mounts that directory read-only:
+
+```yaml
+config:
+  registryConfigPath: /etc/containerd/certs.d
+```
+
+The driver reads `<registryConfigPath>/<registry>/hosts.toml`, or
+`<registryConfigPath>/_default/hosts.toml` if the registry has no directory of
+its own. It reads the file on every pull, so changes take effect without a
+restart. A registry listed under `mirrors` ignores its `hosts.toml`. In
+`hosts.toml` the driver honours the order of the `[host]` entries,
+`capabilities` (a host needs `pull`, plus `resolve` for tag references) and
+`override_path`, which is how a Harbor proxy project is addressed:
+
+```toml
+# /etc/containerd/certs.d/docker.io/hosts.toml
+server = "https://registry-1.docker.io"
+
+[host."https://harbor.example.com/v2/dockerhub-proxy"]
+  capabilities = ["pull", "resolve"]
+  override_path = true
+```
+
+Some `hosts.toml` features aren't supported:
+
+- `server` is ignored. The fallback is always the registry in the model
+  reference.
+- `ca`, `client` and `header` are ignored. TLS verification is already skipped
+  for all pulls.
+- A host whose API root is not `/v2` or `/v2/<prefix>` is rejected. One example
+  is `https://mirror/some/path` without `override_path`. If `hosts.toml` can't be
+  used, the driver logs a warning and pulls from the upstream registry.
+
 ## Basic Usage
 
 ### Create Model Artifact with modctl

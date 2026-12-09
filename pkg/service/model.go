@@ -65,7 +65,15 @@ func NewModelArtifact(b backend.Backend, reference string, plainHTTP bool) *Mode
 	}
 }
 
+// Tests patch Inspect with gomonkey, which stops working once the compiler
+// inlines this wrapper.
+//
+//go:noinline
 func (m *ModelArtifact) Inspect(ctx context.Context, reference string) (*backend.InspectedModelArtifact, error) {
+	return m.inspectWithRetry(ctx, reference, 3)
+}
+
+func (m *ModelArtifact) inspectWithRetry(ctx context.Context, reference string, attempts int) (*backend.InspectedModelArtifact, error) {
 	start := time.Now()
 	defer func() {
 		logger.Logger().WithContext(ctx).Infof(
@@ -81,7 +89,7 @@ func (m *ModelArtifact) Inspect(ctx context.Context, reference string) (*backend
 			PlainHTTP: m.plainHTTP,
 		})
 		return err
-	}, 3, 1*time.Second); err != nil {
+	}, attempts, 1*time.Second); err != nil {
 		return nil, errors.Wrapf(err, "inspect model: %s", reference)
 	}
 
@@ -109,6 +117,30 @@ func (m *ModelArtifact) inspect(ctx context.Context) error {
 	m.artifact = artifact
 
 	return nil
+}
+
+// probe inspects the artifact once, without retries, so an unreachable
+// mirror is given up on quickly. On success the result is kept, which saves
+// the later inspection for disk quota and file patterns.
+func (m *ModelArtifact) probe(ctx context.Context) error {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+
+	artifact, err := m.inspectWithRetry(ctx, m.Reference, 1)
+	if err != nil {
+		return err
+	}
+	m.artifact = artifact
+
+	return nil
+}
+
+// Artifact returns the inspected artifact, inspecting it on first use.
+func (m *ModelArtifact) Artifact(ctx context.Context) (*backend.InspectedModelArtifact, error) {
+	if err := m.inspect(ctx); err != nil {
+		return nil, err
+	}
+	return m.artifact, nil
 }
 
 func (m *ModelArtifact) getLayers(ctx context.Context, excludeWeights bool, excludeFilePatterns []string) (
