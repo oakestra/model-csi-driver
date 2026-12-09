@@ -302,3 +302,30 @@ func TestHookManager_DeleteByPrefix(t *testing.T) {
 	require.Len(t, hm.hooks, 1)
 	require.Contains(t, hm.hooks, kept)
 }
+
+func TestStatusManager_SetFailsWhenStatusCannotBeReplaced(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	statusPath := filepath.Join(dir, "status.json")
+	// A non-empty directory in the way makes the rename fail.
+	require.NoError(t, os.MkdirAll(filepath.Join(statusPath, "blocker"), 0755))
+
+	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
+	require.Error(t, err)
+
+	_, statErr := os.Stat(statusPath + ".tmp")
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestStatusManager_SetFailsWhenTempFileCannotBeWritten(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	require.NoError(t, os.Mkdir(statusPath+".tmp", 0755))
+
+	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
+	require.Error(t, err)
+}

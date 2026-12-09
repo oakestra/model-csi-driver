@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -543,6 +544,9 @@ func testDynamicConcurrentVolume(t *testing.T, cfg *config.Config, server *Serve
 }
 
 func TestServer(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("needs root on linux to bind mount volumes")
+	}
 	require.NoError(t, os.Setenv("X_CSI_MODE", "node"))
 	require.NoError(t, os.Setenv("CSI_NODE_ID", "test-node-id"))
 	rootDir, err := os.MkdirTemp("/tmp", "model-csi-driver")

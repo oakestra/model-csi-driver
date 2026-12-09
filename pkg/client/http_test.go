@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/modelpack/model-csi-driver/pkg/status"
@@ -18,7 +19,12 @@ import (
 // setupUnixServer creates a test unix socket HTTP server using httptest and returns the socket path.
 func setupTestHTTPServer(t *testing.T, mux *http.ServeMux) string {
 	t.Helper()
-	sockPath := fmt.Sprintf("%s/test-%d.sock", t.TempDir(), os.Getpid())
+	// t.TempDir() contains the test name, which gets too long for a unix
+	// socket path on macOS (104 bytes).
+	sockDir, err := os.MkdirTemp("", "sock")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "test.sock")
 
 	ln, err := net.Listen("unix", sockPath)
 	require.NoError(t, err)
