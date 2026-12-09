@@ -61,6 +61,17 @@ func (hm *HookManager) Delete(key string) {
 	delete(hm.hooks, key)
 }
 
+func (hm *HookManager) DeleteByPrefix(prefix string) {
+	hm.mutex.Lock()
+	defer hm.mutex.Unlock()
+
+	for key := range hm.hooks {
+		if strings.HasPrefix(key, prefix) {
+			delete(hm.hooks, key)
+		}
+	}
+}
+
 type Hook struct {
 	ctx        context.Context
 	mutex      sync.RWMutex

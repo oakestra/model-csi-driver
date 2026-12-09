@@ -47,11 +47,23 @@ func UMount(ctx context.Context, mountPoint string, lazy bool) error {
 	} else {
 		out, err = execCmd(ctx, umountCmd, mountPoint)
 	}
-	if err != nil && (!strings.Contains(err.Error(), "not mounted") && !strings.Contains(err.Error(), "mountpoint not found")) {
+	if err != nil && !isNotMounted(out, err) {
 		return fmt.Errorf("unmounting failed: %v cmd: '%s %s' output: %q",
 			err, umountCmd, mountPoint, string(out))
 	}
 	return nil
+}
+
+// umount prints the reason to stderr, err itself is just "exit status 32".
+func isNotMounted(out string, err error) bool {
+	for _, msg := range []string{out, err.Error()} {
+		if strings.Contains(msg, "not mounted") ||
+			strings.Contains(msg, "mountpoint not found") ||
+			strings.Contains(msg, "no mount point specified") {
+			return true
+		}
+	}
+	return false
 }
 
 func IsMounted(ctx context.Context, mountPoint string) (bool, error) {

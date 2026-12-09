@@ -268,3 +268,64 @@ func TestHook_GetTotal_FromManifestLayers(t *testing.T) {
 	// total comes from manifest.Layers
 	require.Equal(t, 2, p.Total)
 }
+
+func TestStatusManager_SetLeavesNoTempFile(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	statusPath := filepath.Join(dir, "status.json")
+	for _, state := range []State{StatePullRunning, StatePullSucceeded} {
+		_, err = sm.Set(statusPath, Status{VolumeName: "pvc-atomic", State: state})
+		require.NoError(t, err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "status.json", entries[0].Name())
+
+	got, err := sm.Get(statusPath)
+	require.NoError(t, err)
+	require.Equal(t, StatePullSucceeded, got.State)
+}
+
+func TestHookManager_DeleteByPrefix(t *testing.T) {
+	hm := NewHookManager()
+	kept := "/root/volumes/csi-ab/models/m1/status.json"
+	hm.Set("/root/volumes/csi-a/models/m1/status.json", NewHook(context.Background(), ""))
+	hm.Set("/root/volumes/csi-a/models/m2/status.json", NewHook(context.Background(), ""))
+	hm.Set(kept, NewHook(context.Background(), ""))
+
+	hm.DeleteByPrefix("/root/volumes/csi-a/")
+
+	require.Len(t, hm.hooks, 1)
+	require.Contains(t, hm.hooks, kept)
+}
+
+func TestStatusManager_SetFailsWhenStatusCannotBeReplaced(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	statusPath := filepath.Join(dir, "status.json")
+	// A non-empty directory in the way makes the rename fail.
+	require.NoError(t, os.MkdirAll(filepath.Join(statusPath, "blocker"), 0755))
+
+	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
+	require.Error(t, err)
+
+	_, statErr := os.Stat(statusPath + ".tmp")
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestStatusManager_SetFailsWhenTempFileCannotBeWritten(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	require.NoError(t, os.Mkdir(statusPath+".tmp", 0755))
+
+	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
+	require.Error(t, err)
+}

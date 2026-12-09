@@ -22,8 +22,19 @@ func getUsedSize(path string) (int64, error) {
 	var total int64 = 0
 	inodes := make(map[uint64]bool)
 
-	err := filepath.Walk(path, func(fname string, info os.FileInfo, err error) error {
+	err := filepath.Walk(path, usedSizeWalker(path, inodes, &total))
+
+	return total, err
+}
+
+func usedSizeWalker(root string, inodes map[uint64]bool, total *int64) filepath.WalkFunc {
+	return func(fname string, info os.FileInfo, err error) error {
 		if err != nil {
+			// Other volumes get deleted while we walk. Skip what is gone,
+			// otherwise an unrelated pull fails its quota check.
+			if fname != root && os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
@@ -34,16 +45,14 @@ func getUsedSize(path string) (int64, error) {
 		if info.Mode().IsRegular() || info.IsDir() {
 			if exist := inodes[inode]; !exist {
 				inodes[inode] = true
-				total += int64(stat.Blocks) * 512
+				*total += int64(stat.Blocks) * 512
 			}
 		} else if info.Mode()&os.ModeSymlink != 0 {
-			total += int64(stat.Blocks) * 512
+			*total += int64(stat.Blocks) * 512
 		}
 
 		return nil
-	})
-
-	return total, err
+	}
 }
 
 func NewDiskQuotaChecker(cfg *config.Config) *DiskQuotaChecker {

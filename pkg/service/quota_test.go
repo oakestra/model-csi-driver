@@ -13,98 +13,96 @@ import (
 	modctlConfig "github.com/modelpack/modctl/pkg/config"
 	"github.com/modelpack/model-csi-driver/pkg/config"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
 
+// Block and directory sizes differ between filesystems, so ask stat instead
+// of assuming ext4's 4096.
+func diskUsage(t *testing.T, paths ...string) int64 {
+	t.Helper()
+	var total int64
+	for _, path := range paths {
+		var st syscall.Stat_t
+		require.NoError(t, syscall.Lstat(path, &st))
+		total += int64(st.Blocks) * 512
+	}
+	return total
+}
+
 func TestGetUsedSize(t *testing.T) {
-	// Create a temporary directory for testing
-	tmpDir, err := os.MkdirTemp("", "size-test-")
-	require.NoError(t, err)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpDir := t.TempDir()
+	counted := []string{tmpDir}
+	requireUsedSize := func() {
+		t.Helper()
+		size, err := getUsedSize(tmpDir)
+		require.NoError(t, err)
+		require.Equal(t, diskUsage(t, counted...), size)
+	}
 
-	// Test case 1: Empty directory
-	size, err := getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096), size)
+	// Empty directory
+	requireUsedSize()
 
-	// Test case 2: Directory with a small file
+	// Small file
 	testFile := filepath.Join(tmpDir, "test.txt")
-	content := []byte("test content")
-	err = os.WriteFile(testFile, content, 0644)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(testFile, []byte("test content"), 0644))
+	counted = append(counted, testFile)
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*2), size)
-
-	// Test case 3: Directory with subdirectory and file
+	// Subdirectory with a file
 	subDir := filepath.Join(tmpDir, "subdir")
-	err = os.Mkdir(subDir, 0755)
-	require.NoError(t, err)
-
+	require.NoError(t, os.Mkdir(subDir, 0755))
 	subFile := filepath.Join(subDir, "subfile.txt")
-	subContent := []byte("content in subdir")
-	err = os.WriteFile(subFile, subContent, 0644)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(subFile, []byte("content in subdir"), 0644))
+	counted = append(counted, subDir, subFile)
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*4), size)
-
-	// Test case 4: Directory with symlink
+	// Symlink: counts itself, not its target
 	symlinkPath := filepath.Join(tmpDir, "symlink")
-	err = os.Symlink(testFile, symlinkPath)
-	require.NoError(t, err)
+	require.NoError(t, os.Symlink(testFile, symlinkPath))
+	counted = append(counted, symlinkPath)
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*4), size)
-
-	// Test case 5: Non-existent path
-	_, err = getUsedSize("/non/existent/path")
+	// Non-existent path
+	_, err := getUsedSize("/non/existent/path")
 	require.Error(t, err)
 
-	// Test case 6: Hard link (same inode)
-	hardlinkPath := filepath.Join(tmpDir, "hardlink")
-	err = os.Link(testFile, hardlinkPath)
-	require.NoError(t, err)
+	// Hard link: same inode, counted once
+	require.NoError(t, os.Link(testFile, filepath.Join(tmpDir, "hardlink")))
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*4), size)
+	// Special files are ignored
+	require.NoError(t, syscall.Mkfifo(filepath.Join(tmpDir, "special"), 0666))
+	requireUsedSize()
 
-	// Test case 7: Directory with special files (should be ignored)
-	specialFile := filepath.Join(tmpDir, "special")
-	err = syscall.Mknod(specialFile, syscall.S_IFSOCK|0666, int(unix.Mkdev(255, 0)))
-	require.NoError(t, err)
-
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*4), size)
-
-	// Test case 8: Directory with a holed file
+	// Sparse file: only allocated blocks count
 	holedFile := filepath.Join(tmpDir, "holedfile")
 	f, err := os.Create(holedFile)
 	require.NoError(t, err)
-	defer func() { _ = f.Close() }()
-	err = f.Truncate(1024 * 1024) // 1MB sparse file
+	require.NoError(t, f.Truncate(1024*1024))
+	_, err = f.WriteAt([]byte("data at offset"), 512*1024)
 	require.NoError(t, err)
-	_, err = f.WriteAt([]byte("data at offset"), 512*1024) // Write data at 512KB offset
-	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	counted = append(counted, holedFile)
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
-	require.NoError(t, err)
-	require.Equal(t, int64(4096*5), size)
-
-	// Test case 9: Directory with a file with 3MiB + 1 byte
+	// File with 3MiB + 1 byte
 	largeFile := filepath.Join(tmpDir, "largefile")
-	largeContent := make([]byte, 3*1024*1024+1)
-	err = os.WriteFile(largeFile, largeContent, 0644)
-	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(largeFile, make([]byte, 3*1024*1024+1), 0644))
+	counted = append(counted, largeFile)
+	requireUsedSize()
 
-	size, err = getUsedSize(tmpDir)
+	size, err := getUsedSize(tmpDir)
 	require.NoError(t, err)
-	require.Equal(t, int64(4096*5+(1048576*3+4096)), size)
+	require.GreaterOrEqual(t, size, int64(3*1024*1024+1))
+}
+
+func TestUsedSizeWalker_SkipsVanishedEntries(t *testing.T) {
+	var total int64
+	walk := usedSizeWalker("/root", map[uint64]bool{}, &total)
+
+	require.NoError(t, walk("/root/volumes/pvc-gone", nil, os.ErrNotExist))
+	require.ErrorIs(t, walk("/root", nil, os.ErrNotExist), os.ErrNotExist)
+	require.ErrorIs(t, walk("/root/volumes", nil, os.ErrPermission), os.ErrPermission)
+	require.Zero(t, total)
 }
 
 func TestDiskQuotaChecker(t *testing.T) {
@@ -168,10 +166,12 @@ func TestDiskQuotaChecker(t *testing.T) {
 	// Update the DiskUsageLimit to 0MiB
 	cfg.Get().Features.DiskUsageLimit = 0
 
-	// Mock syscall.Statfs to 4MiB available space
+	// Patch syscall.Statfs only once, a second patch of the same function
+	// doesn't reliably take effect on arm64.
+	var availMiB uint64 = 4
 	patchStatfs := gomonkey.ApplyFunc(syscall.Statfs,
 		func(path string, stat *syscall.Statfs_t) error {
-			stat.Bavail = 4
+			stat.Bavail = availMiB
 			stat.Bsize = 1024 * 1024
 			return nil
 		})
@@ -180,15 +180,7 @@ func TestDiskQuotaChecker(t *testing.T) {
 	err = checker.Check(ctx, modelArtifact, false, nil)
 	require.True(t, errors.Is(err, syscall.ENOSPC))
 
-	// Mock syscall.Statfs to 5MiB available space
-	patchStatfs = gomonkey.ApplyFunc(syscall.Statfs,
-		func(path string, stat *syscall.Statfs_t) error {
-			stat.Bavail = 5
-			stat.Bsize = 1024 * 1024
-			return nil
-		})
-	defer patchStatfs.Reset()
-
+	availMiB = 5
 	err = checker.Check(ctx, modelArtifact, false, nil)
 	require.NoError(t, err)
 }

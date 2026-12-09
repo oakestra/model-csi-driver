@@ -24,15 +24,10 @@ type DynamicServerHandler struct {
 	svc *Service
 }
 
+var identifierRegexp = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
+
 func checkIdentifier(identifier string) bool {
-	if identifier == "" {
-		return false
-	}
-	matched, err := regexp.MatchString("^[a-zA-Z0-9_-]+$", identifier)
-	if err != nil {
-		return false
-	}
-	return matched
+	return identifierRegexp.MatchString(identifier)
 }
 
 func handleError(c echo.Context, err error) error {

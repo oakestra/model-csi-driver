@@ -2,6 +2,7 @@ package mounter
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,3 +51,13 @@ func TestMount_ExecFails_CoversFunction(t *testing.T) {
 	require.Contains(t, err.Error(), "mount failed")
 }
 
+
+func TestIsNotMounted(t *testing.T) {
+	exitErr := errors.New("exit status 32")
+
+	// umount reports the reason on stderr, not in the exit error.
+	require.True(t, isNotMounted("umount: /mnt/x: not mounted.\n", exitErr))
+	require.True(t, isNotMounted("umount: /mnt/x: mountpoint not found\n", exitErr))
+	require.True(t, isNotMounted("umount: /mnt/x: no mount point specified.\n", exitErr))
+	require.False(t, isNotMounted("umount: /mnt/x: target is busy.\n", exitErr))
+}

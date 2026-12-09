@@ -111,8 +111,15 @@ func (sm *StatusManager) set(statusPath string, status Status) (*Status, error) 
 		return nil, errors.Wrap(err, "marshal status")
 	}
 
-	if err := os.WriteFile(statusPath, statusBytes, 0644); err != nil {
+	// model-csi-cli reads this file from inside the pod, so swap it in with
+	// a rename instead of truncating it in place.
+	tmpPath := statusPath + ".tmp"
+	if err := os.WriteFile(tmpPath, statusBytes, 0644); err != nil {
 		return nil, errors.Wrap(err, "write status file")
+	}
+	if err := os.Rename(tmpPath, statusPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, errors.Wrap(err, "replace status file")
 	}
 
 	return &status, nil

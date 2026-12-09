@@ -81,6 +81,8 @@ func (s *Service) nodeUnPublishVolumeDynamic(ctx context.Context, volumeName, ta
 	if err := os.RemoveAll(sourceVolumeDir); err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "remove dynamic volume dir").Error())
 	}
+	// Hooks of mounts the pod didn't delete itself would stay around forever.
+	s.sm.HookManager.DeleteByPrefix(sourceVolumeDir + string(filepath.Separator))
 
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }

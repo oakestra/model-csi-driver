@@ -135,14 +135,8 @@ func (worker *Worker) PullModel(
 	start := time.Now()
 
 	statusPath := filepath.Join(filepath.Dir(modelDir), "status.json")
-	err := worker.pullModel(ctx, statusPath, volumeName, mountID, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns)
+	err := worker.pullModel(ctx, isStaticVolume, statusPath, volumeName, mountID, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns)
 	metrics.NodeOpObserve("pull_image", start, err)
-
-	if err != nil && !errors.Is(err, ErrConflict) {
-		if err2 := worker.DeleteModel(ctx, isStaticVolume, volumeName, mountID); err2 != nil {
-			return errors.Wrapf(err, "delete model: %v", err2)
-		}
-	}
 
 	return err
 }
@@ -165,15 +159,10 @@ func (worker *Worker) PullModelDetached(ctx context.Context, volumeName, referen
 
 	resultCh := worker.inflight.DoChan(inflightKey, func() (interface{}, error) {
 		start := time.Now()
-		err := worker.doPull(bgCtx, statusPath, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns, true)
+		err := worker.pullOrCleanup(bgCtx, true, statusPath, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns, true)
 		metrics.NodeOpObserve("pull_image", start, err)
 		if err != nil {
 			logger.WithContext(bgCtx).WithError(err).Errorf("detached pull model failed: %s", reference)
-			// Clean up here, not in the caller: the request that started a
-			// long pull is usually gone by the time it fails.
-			if err2 := worker.DeleteModel(bgCtx, true, volumeName, ""); err2 != nil {
-				return nil, errors.Wrapf(err, "delete model: %v", err2)
-			}
 			return nil, err
 		}
 		logger.WithContext(bgCtx).Infof("detached pull model succeeded: %s (%s)", reference, time.Since(start))
@@ -192,10 +181,10 @@ func (worker *Worker) PullModelDetached(ctx context.Context, volumeName, referen
 	}
 }
 
-func (worker *Worker) pullModel(ctx context.Context, statusPath, volumeName, mountID, reference, modelDir string, checkDiskQuota, excludeModelWeights bool, excludeFilePatterns []string) error {
+func (worker *Worker) pullModel(ctx context.Context, isStaticVolume bool, statusPath, volumeName, mountID, reference, modelDir string, checkDiskQuota, excludeModelWeights bool, excludeFilePatterns []string) error {
 	inflightKey, _ := pullKeys(volumeName, mountID)
 	_, err, shared := worker.inflight.Do(inflightKey, func() (interface{}, error) {
-		return nil, worker.doPull(ctx, statusPath, volumeName, mountID, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns, false)
+		return nil, worker.pullOrCleanup(ctx, isStaticVolume, statusPath, volumeName, mountID, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns, false)
 	})
 	if err != nil {
 		logger.WithContext(ctx).WithError(err).Errorf("pull model failed (shared=%v)", shared)
@@ -204,6 +193,20 @@ func (worker *Worker) pullModel(ctx context.Context, statusPath, volumeName, mou
 	logger.WithContext(ctx).Infof("pull model succeeded (shared=%v)", shared)
 
 	return nil
+}
+
+// pullOrCleanup removes the volume dir when the pull fails. Only call it from
+// inside the pull singleflight: DeleteModel cancels whatever pull is
+// registered for the volume, so cleaning up after the singleflight returned
+// could kill a retry that already started.
+func (worker *Worker) pullOrCleanup(ctx context.Context, isStaticVolume bool, statusPath, volumeName, mountID, reference, modelDir string, checkDiskQuota, excludeModelWeights bool, excludeFilePatterns []string, reusePulled bool) error {
+	err := worker.doPull(ctx, statusPath, volumeName, mountID, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns, reusePulled)
+	if err != nil && !errors.Is(err, ErrConflict) {
+		if err2 := worker.DeleteModel(ctx, isStaticVolume, volumeName, mountID); err2 != nil {
+			return errors.Wrapf(err, "delete model: %v", err2)
+		}
+	}
+	return err
 }
 
 // doPull pulls under the per-volume lock and registers a cancel func for

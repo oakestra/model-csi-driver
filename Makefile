@@ -22,9 +22,9 @@ release:
 
 test:
 	@echo "Running tests for all packages except pkg/server (requires sudo)..."
-	@go list ./... | grep -v -E github.com/modelpack/model-csi-driver/pkg/server | xargs go test -tags disable_libgit2 -race -v -timeout 10m
+	@go list ./... | grep -v -E github.com/modelpack/model-csi-driver/pkg/server | xargs go test -tags disable_libgit2 -gcflags=all=-l -race -v -timeout 10m
 	@echo "Running tests for pkg/server (with sudo)..."
-	@go test -tags disable_libgit2 -race -c -o ./server.test github.com/modelpack/model-csi-driver/pkg/server
+	@go test -tags disable_libgit2 -gcflags=all=-l -race -c -o ./server.test github.com/modelpack/model-csi-driver/pkg/server
 	@sudo CONFIG_PATH=./test/testdata/config.test.yaml ./server.test -test.v -test.timeout 10m
 	@rm -f ./server.test
 	@echo "All tests completed successfully!"
@@ -33,14 +33,14 @@ test-coverage:
 	@echo "mode: atomic" > coverage.out
 	@echo "Running tests with coverage for non-server packages..."
 	@for pkg in $$(go list ./... | grep -v -E github.com/modelpack/model-csi-driver/pkg/server); do \
-		go test -tags disable_libgit2 -race -coverprofile=coverage.tmp -covermode=atomic -timeout 10m $$pkg || exit 1; \
+		go test -tags disable_libgit2 -gcflags=all=-l -race -coverprofile=coverage.tmp -covermode=atomic -timeout 10m $$pkg || exit 1; \
 		if [ -f coverage.tmp ]; then \
 			tail -n +2 coverage.tmp >> coverage.out; \
 			rm coverage.tmp; \
 		fi; \
 	done
 	@echo "Running tests with coverage for pkg/server..."
-	@go test -tags disable_libgit2 -race -covermode=atomic -c -o ./server.test github.com/modelpack/model-csi-driver/pkg/server
+	@go test -tags disable_libgit2 -gcflags=all=-l -race -covermode=atomic -c -o ./server.test github.com/modelpack/model-csi-driver/pkg/server
 	@sudo CONFIG_PATH=./test/testdata/config.test.yaml ./server.test -test.coverprofile=coverage.server.out -test.timeout 10m || exit 1
 	@if [ -f coverage.server.out ]; then \
 		tail -n +2 coverage.server.out >> coverage.out; \
@@ -55,7 +55,7 @@ test-coverage-ci:
 	@echo "Running CI coverage (excluding pkg/server)..."
 	$(eval PKGS := $(shell go list -tags disable_libgit2 ./pkg/... | grep -v pkg/server))
 	$(eval COVERPKG := $(shell go list -tags disable_libgit2 ./pkg/... | grep -v pkg/server | tr '\n' ',' | sed 's/,$$//'))  
-	@go test -tags disable_libgit2 -race \
+	@go test -tags disable_libgit2 -gcflags=all=-l -race \
 		-coverprofile=coverage.raw.out \
 		-coverpkg=$(COVERPKG) \
 		-covermode=atomic \
