@@ -116,7 +116,7 @@ func TestStatusManager_GetWithHookProgress(t *testing.T) {
 	require.NoError(t, err)
 
 	// Register a hook and add some progress.
-	hook := NewHook(context.Background())
+	hook := NewHook(context.Background(), "")
 	hook.SetTotal(2)
 	sm.HookManager.Set(statusPath, hook)
 
@@ -145,7 +145,7 @@ func TestHookManager_SetGetDelete(t *testing.T) {
 	p := hm.GetProgress("k1")
 	require.Equal(t, 0, p.Total)
 
-	hook := NewHook(context.Background())
+	hook := NewHook(context.Background(), "")
 	hook.SetTotal(5)
 	hm.Set("k1", hook)
 
@@ -160,14 +160,14 @@ func TestHookManager_SetGetDelete(t *testing.T) {
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 func TestHook_SetTotal(t *testing.T) {
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 	h.SetTotal(10)
 	p := h.GetProgress()
 	require.Equal(t, 10, p.Total)
 }
 
 func TestHook_BeforeAndAfterPullLayer_Success(t *testing.T) {
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 	h.SetTotal(1)
 
 	desc := ocispec.Descriptor{
@@ -194,7 +194,7 @@ func TestHook_BeforeAndAfterPullLayer_Success(t *testing.T) {
 }
 
 func TestHook_AfterPullLayer_WithError(t *testing.T) {
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 
 	desc := ocispec.Descriptor{
 		Digest:    digest.Digest("sha256:fail"),
@@ -207,19 +207,19 @@ func TestHook_AfterPullLayer_WithError(t *testing.T) {
 
 	p := h.GetProgress()
 	require.Len(t, p.Items, 1)
-	require.Equal(t, os.ErrInvalid, p.Items[0].Error)
+	require.Equal(t, os.ErrInvalid.Error(), p.Items[0].Error)
 }
 
 func TestHook_AfterPullLayer_UnknownDigest(t *testing.T) {
 	// AfterPullLayer on an unregistered digest should not panic.
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 	desc := ocispec.Descriptor{Digest: digest.Digest("sha256:unknown")}
 	// Should not panic.
 	h.AfterPullLayer(desc, nil)
 }
 
 func TestHook_GetProgress_Sorted(t *testing.T) {
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 
 	now := time.Now()
 	manifest := ocispec.Manifest{}
@@ -253,7 +253,7 @@ func TestHook_GetProgress_Sorted(t *testing.T) {
 }
 
 func TestHook_GetTotal_FromManifestLayers(t *testing.T) {
-	h := NewHook(context.Background())
+	h := NewHook(context.Background(), "")
 
 	manifest := ocispec.Manifest{
 		Layers: []ocispec.Descriptor{

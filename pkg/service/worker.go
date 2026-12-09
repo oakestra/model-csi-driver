@@ -255,7 +255,7 @@ func (worker *Worker) doPull(ctx context.Context, statusPath, volumeName, mountI
 		return errors.Wrapf(err, "cleanup model directory before pull: %s", modelDir)
 	}
 
-	hook := status.NewHook(ctx)
+	hook := status.NewHook(ctx, modelDir)
 	worker.sm.HookManager.Set(statusPath, hook)
 
 	var diskQuotaChecker *DiskQuotaChecker

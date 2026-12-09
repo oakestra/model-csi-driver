@@ -141,12 +141,12 @@ func main() {
 					}
 
 					tw := tabwriter.NewWriter(os.Stdout, 1, 8, 1, '\t', 0)
-					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n", "Mount ID", "Reference", "State"); err != nil {
+					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", "Mount ID", "Reference", "State", "Progress"); err != nil {
 						return errors.Wrap(err, "write header")
 					}
 
 					for _, mount := range mounts {
-						if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n", mount.MountID, mount.Reference, mount.State); err != nil {
+						if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", mount.MountID, mount.Reference, mount.State, mount.Progress.Summary()); err != nil {
 							return errors.Wrap(err, "write mount")
 						}
 					}
