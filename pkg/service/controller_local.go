@@ -216,6 +216,10 @@ func (s *Service) localListVolumes(
 	}
 
 	volumeDirEntries, err := os.ReadDir(volumesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		// The dir appears with the first volume, so a fresh node has nothing to list.
+		return &csi.ListVolumesResponse{Entries: []*csi.ListVolumesResponse_Entry{}}, nil
+	}
 	if err != nil {
 		logger.WithContext(ctx).WithError(err).Errorf("failed to read volumes dir")
 		return nil, status.Error(codes.Internal, err.Error())

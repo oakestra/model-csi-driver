@@ -173,7 +173,9 @@ func (s *Service) ListVolumes(
 	if s.cfg.Get().IsControllerMode() {
 		resp, err = s.remoteListVolumes(ctx, req)
 	} else {
-		return nil, status.Error(codes.Unimplemented, "local list volumes not implemented")
+		// Nodes list their own volumes. Clients on external_csi_endpoint use
+		// this to read pull state and progress.
+		resp, err = s.localListVolumes(ctx, req)
 	}
 
 	if err != nil {

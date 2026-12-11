@@ -345,9 +345,38 @@ func TestDeleteVolume_NodeMode_StaticVolume(t *testing.T) {
 func TestListVolumes_NodeMode(t *testing.T) {
 	svc, _ := newNodeService(t)
 	ctx := context.Background()
-	// Node mode always returns Unimplemented for ListVolumes
-	_, err := svc.ListVolumes(ctx, &csi.ListVolumesRequest{})
-	require.Error(t, err)
+	cfg := svc.cfg.Get()
+
+	statusPath := filepath.Join(cfg.GetVolumeDir("vol-1"), "status.json")
+	_, err := svc.sm.Set(statusPath, status.Status{
+		VolumeName: "vol-1",
+		Reference:  "test/model:latest",
+		State:      status.StatePullRunning,
+	})
+	require.NoError(t, err)
+	hook := status.NewHook(ctx, "")
+	hook.SetTotal(3)
+	hook.SetTotalBytes(1024)
+	svc.sm.HookManager.Set(statusPath, hook)
+	// A volume dir without status.json, e.g. one being cleaned up, is skipped.
+	require.NoError(t, os.MkdirAll(cfg.GetVolumeDir("vol-2"), 0750))
+
+	resp, err := svc.ListVolumes(ctx, &csi.ListVolumesRequest{})
+	require.NoError(t, err)
+	require.Len(t, resp.Entries, 1)
+	vol := resp.Entries[0].Volume
+	require.Equal(t, "vol-1", vol.VolumeId)
+	require.Equal(t, "test/model:latest", vol.VolumeContext[cfg.ParameterKeyReference()])
+	require.Equal(t, status.StatePullRunning, vol.VolumeContext[cfg.ParameterKeyStatusState()])
+	require.JSONEq(t, `{"total":3,"finished":0,"total_bytes":1024,"downloaded_bytes":0,"items":[]}`,
+		vol.VolumeContext[cfg.ParameterKeyStatusProgress()])
+}
+
+func TestListVolumes_NodeMode_NoVolumes(t *testing.T) {
+	svc, _ := newNodeService(t)
+	resp, err := svc.ListVolumes(context.Background(), &csi.ListVolumesRequest{})
+	require.NoError(t, err)
+	require.Empty(t, resp.Entries)
 }
 
 // --- NewDynamicServerManager ---

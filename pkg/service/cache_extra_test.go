@@ -74,8 +74,9 @@ func TestLocalListVolumes_EmptyVolumesDir(t *testing.T) {
 func TestLocalListVolumes_NoVolumesDir(t *testing.T) {
 	svc, _ := newNodeService(t)
 	ctx := context.Background()
-	_, err := svc.localListVolumes(ctx, &csi.ListVolumesRequest{})
-	require.Error(t, err)
+	resp, err := svc.localListVolumes(ctx, &csi.ListVolumesRequest{})
+	require.NoError(t, err)
+	require.Empty(t, resp.Entries)
 }
 
 // --- localCreateVolume dynamic path ---
