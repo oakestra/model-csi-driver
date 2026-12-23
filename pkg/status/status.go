@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,45 @@ type Status struct {
 	State      State    `json:"state,omitempty"`
 	Inline     bool     `json:"inline,omitempty"`
 	Progress   Progress `json:"progress,omitempty"`
+	// nil in files written by drivers that didn't record the filters, where a
+	// partial model can't be told from a full one.
+	Filters *Filters `json:"filters,omitempty"`
+}
+
+// Filters are the options that decide which files of a model get pulled.
+type Filters struct {
+	ExcludeModelWeights bool     `json:"exclude_model_weights"`
+	ExcludeFilePatterns []string `json:"exclude_file_patterns,omitempty"`
+}
+
+// Equal reports whether both select the same files. Pattern order matters,
+// the last match wins.
+func (f Filters) Equal(other Filters) bool {
+	return f.ExcludeModelWeights == other.ExcludeModelWeights &&
+		slices.Equal(f.ExcludeFilePatterns, other.ExcludeFilePatterns)
+}
+
+// ErrUnsafePath is returned for paths a pod has redirected with a symlink.
+var ErrUnsafePath = errors.New("unsafe path")
+
+// CheckRealDirs fails with ErrUnsafePath if one of paths exists but is not a
+// real directory. Dynamic volumes are visible inside the pod, which could
+// otherwise plant a symlink and make the privileged driver write to or delete
+// from anywhere on the node.
+func CheckRealDirs(paths ...string) error {
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errors.Wrapf(err, "check directory: %s", path)
+		}
+		if !info.IsDir() {
+			return errors.Wrapf(ErrUnsafePath, "%s is not a directory", path)
+		}
+	}
+	return nil
 }
 
 func NewStatusManager() (*StatusManager, error) {
@@ -100,29 +140,49 @@ func NewStatusManager() (*StatusManager, error) {
 	}, nil
 }
 
-func (sm *StatusManager) set(statusPath string, status Status) (*Status, error) {
+// writeTemp writes status to a temporary file next to statusPath.
+func writeTemp(statusPath string, status Status) (string, error) {
 	volumeStatusDir := filepath.Dir(statusPath)
+	// .../models/<mount id>/status.json belongs to a dynamic volume.
+	if modelsDir := filepath.Dir(volumeStatusDir); filepath.Base(modelsDir) == "models" {
+		if err := CheckRealDirs(modelsDir, volumeStatusDir); err != nil {
+			return "", errors.Wrap(err, "check status dir")
+		}
+	}
 	if err := os.MkdirAll(volumeStatusDir, 0755); err != nil {
-		return nil, errors.Wrap(err, "create status dir")
+		return "", errors.Wrap(err, "create status dir")
 	}
 
 	statusBytes, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
-		return nil, errors.Wrap(err, "marshal status")
+		return "", errors.Wrap(err, "marshal status")
 	}
 
-	// model-csi-cli reads this file from inside the pod, so swap it in with
-	// a rename instead of truncating it in place.
-	tmpPath := statusPath + ".tmp"
-	if err := os.WriteFile(tmpPath, statusBytes, 0644); err != nil {
-		return nil, errors.Wrap(err, "write status file")
-	}
-	if err := os.Rename(tmpPath, statusPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, errors.Wrap(err, "replace status file")
+	// With a predictable name, a pod could put a symlink there first.
+	tmp, err := os.CreateTemp(volumeStatusDir, filepath.Base(statusPath)+".*.tmp")
+	if err != nil {
+		return "", errors.Wrap(err, "create temporary status file")
 	}
 
-	return &status, nil
+	_, err = tmp.Write(statusBytes)
+	if err == nil {
+		// CreateTemp uses 0600, but model-csi-cli may not run as root.
+		err = tmp.Chmod(0644)
+	}
+	// Losing the start of a pull is harmless, it is pulled again then. And
+	// unpublish needs to see it quickly.
+	if err == nil && status.State != StatePullRunning {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", errors.Wrap(err, "write status file")
+	}
+
+	return tmp.Name(), nil
 }
 
 func (sm *StatusManager) get(statusPath string) (*Status, error) {
@@ -159,14 +219,24 @@ func (sm *StatusManager) getWithLock(statusPath string) (*Status, error) {
 }
 
 func (sm *StatusManager) Set(statusPath string, newStatus Status) (*Status, error) {
-	sm.mutex.Lock()
-	defer sm.mutex.Unlock()
-
-	status, err := sm.set(statusPath, newStatus)
+	// Not under the lock: the fsync can take long on a busy disk, and the lock
+	// is shared by all volumes.
+	tmpPath, err := writeTemp(statusPath, newStatus)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create new status: %s", statusPath)
 	}
-	return status, nil
+
+	sm.mutex.Lock()
+	defer sm.mutex.Unlock()
+
+	// model-csi-cli reads this file from inside the pod, so swap it in with
+	// a rename instead of truncating it in place.
+	if err := os.Rename(tmpPath, statusPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, errors.Wrapf(err, "replace status file: %s", statusPath)
+	}
+
+	return &newStatus, nil
 }
 
 func (sm *StatusManager) Get(statusPath string) (*Status, error) {
@@ -175,7 +245,11 @@ func (sm *StatusManager) Get(statusPath string) (*Status, error) {
 		return nil, err
 	}
 
-	status.Progress = sm.HookManager.GetProgress(statusPath)
+	// Hooks only live in memory. Without one, the model was pulled before the
+	// last restart and the file has its final progress.
+	if progress, ok := sm.HookManager.LookupProgress(statusPath); ok {
+		status.Progress = progress
+	}
 
 	return status, nil
 }

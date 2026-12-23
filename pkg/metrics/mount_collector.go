@@ -46,7 +46,7 @@ func (c *MountItemCollector) Collect(ch chan<- prometheus.Metric) {
     }
     items := v.([]MountItem)
     for _, it := range items {
-        ch <- prometheus.MustNewConstMetric(
+        metric, err := prometheus.NewConstMetric(
             c.desc,
             prometheus.GaugeValue,
             1,
@@ -55,6 +55,12 @@ func (c *MountItemCollector) Collect(ch chan<- prometheus.Metric) {
             it.VolumeName,
             it.MountID,
         )
+        if err != nil {
+            // Pods can create mount dirs whose name is not valid UTF-8, which
+            // is no valid label. Panicking here would take the driver down.
+            continue
+        }
+        ch <- metric
     }
 }
 

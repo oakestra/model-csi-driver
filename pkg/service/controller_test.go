@@ -2,16 +2,23 @@ package service
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/modelpack/model-csi-driver/pkg/config"
 	"github.com/modelpack/model-csi-driver/pkg/status"
+	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 // newNodeService creates a Service wired up for node-mode testing.
@@ -28,7 +35,9 @@ func newNodeService(t *testing.T) (*Service, string) {
 	require.NoError(t, err)
 	worker, err := NewWorker(cfg, sm)
 	require.NoError(t, err)
-	return &Service{cfg: cfg, sm: sm, worker: worker}, tmpDir
+	svc := &Service{cfg: cfg, sm: sm, worker: worker}
+	svc.DynamicServerManager = NewDynamicServerManager(cfg, svc)
+	return svc, tmpDir
 }
 
 // ─── Simple stub controller methods ────────────────────────────────────────────
@@ -293,6 +302,126 @@ func TestLocalDeleteVolume_InvalidFormat(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, st.Code())
 }
 
+func TestPathTraversalIsRejected(t *testing.T) {
+	svc, tmpDir := newNodeService(t)
+	ctx := context.Background()
+	keep := filepath.Join(tmpDir, "keep")
+	require.NoError(t, os.WriteFile(keep, nil, 0644))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "volumes", "vol", "models", "m1"), 0755))
+
+	for _, id := range []string{".", "..", "../x", "vol/", "/m1", "vol/..", "../vol", "vol/m1/..", "a\x00b"} {
+		_, err := svc.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
+		require.Equal(t, codes.InvalidArgument, grpcStatus.Code(err), "delete %q", id)
+	}
+
+	create := func(name, mountID string) error {
+		_, err := svc.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: name, Parameters: map[string]string{
+			svc.cfg.Get().ParameterKeyType():      "image",
+			svc.cfg.Get().ParameterKeyReference(): "registry/model:v1",
+			svc.cfg.Get().ParameterKeyMountID():   mountID,
+		}})
+		return err
+	}
+	for _, name := range []string{"..", "../../x", "a/b", "a\x00b"} {
+		require.Equal(t, codes.InvalidArgument, grpcStatus.Code(create(name, "")), "create %q", name)
+		require.Equal(t, codes.InvalidArgument, grpcStatus.Code(create("vol", name)), "create mount %q", name)
+		if name == "a/b" {
+			continue // fine for kubelet, see checkVolumeHandle
+		}
+
+		_, err := svc.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: name, TargetPath: t.TempDir()})
+		require.Equal(t, codes.InvalidArgument, grpcStatus.Code(err), "publish %q", name)
+		_, err = svc.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: name, TargetPath: t.TempDir()})
+		require.Equal(t, codes.InvalidArgument, grpcStatus.Code(err), "unpublish %q", name)
+	}
+
+	require.FileExists(t, keep)
+	require.DirExists(t, filepath.Join(tmpDir, "volumes", "vol", "models", "m1"))
+	require.NoError(t, checkPathComponent("volumeId", "my.volume..1"))
+
+	require.NoError(t, checkVolumeHandle("volumeId", "team/qwen"))
+	for _, handle := range []string{"", ".", "..", "../x", "a/../..", "a/..", "/etc", "a\x00"} {
+		require.Error(t, checkVolumeHandle("volumeId", handle), "%q", handle)
+	}
+}
+
+func TestDeleteVolume_DoesNotFollowModelsSymlink(t *testing.T) {
+	svc, tmpDir := newNodeService(t)
+	victim := filepath.Join(tmpDir, "victim", "m1")
+	require.NoError(t, os.MkdirAll(victim, 0755))
+	volumeDir := svc.cfg.Get().GetVolumeDir("csi-vol")
+	require.NoError(t, os.MkdirAll(volumeDir, 0755))
+	require.NoError(t, os.Symlink(filepath.Dir(victim), filepath.Join(volumeDir, "models")))
+
+	_, err := svc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "csi-vol/m1"})
+	require.Equal(t, codes.FailedPrecondition, grpcStatus.Code(err))
+	require.DirExists(t, victim)
+}
+
+// ─── remote calls ────────────────────────────────────────────────────────────
+
+func TestToStatusError(t *testing.T) {
+	remote := pkgerrors.Wrap(grpcStatus.Error(codes.InvalidArgument, "bad"), "call grpc server")
+	require.Equal(t, codes.InvalidArgument, grpcStatus.Code(toStatusError(remote)))
+	require.Equal(t, codes.Internal, grpcStatus.Code(toStatusError(pkgerrors.New("boom"))))
+}
+
+type stubNodes struct {
+	corev1client.NodeInterface
+	node *corev1.Node
+}
+
+func (n *stubNodes) Get(context.Context, string, metav1.GetOptions) (*corev1.Node, error) {
+	return n.node, nil
+}
+
+type stubController struct {
+	csi.UnimplementedControllerServer
+}
+
+func (stubController) DeleteVolume(context.Context, *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	return nil, grpcStatus.Error(codes.ResourceExhausted, "from node")
+}
+
+func TestRemoteCalls_IPv6NodeKeepsStatusCode(t *testing.T) {
+	lis, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback")
+	}
+	server := grpc.NewServer()
+	csi.RegisterControllerServer(server, &stubController{})
+	go func() { _ = server.Serve(lis) }()
+	defer server.Stop()
+
+	_, port, err := net.SplitHostPort(lis.Addr().String())
+	require.NoError(t, err)
+	svc := &Service{
+		cfg:            config.NewWithRaw(&config.RawConfig{ServiceName: "test", Mode: "controller"}),
+		remoteGRPCPort: port,
+		node: &stubNodes{node: &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelHostname: "node-1"}},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "::1"}}},
+		}},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err = svc.DeleteVolume(ctx, &csi.DeleteVolumeRequest{
+		VolumeId: "pvc-1",
+		Secrets:  map[string]string{annotationSelectedNode: "node-1"},
+	})
+	require.Equal(t, codes.ResourceExhausted, grpcStatus.Code(err), "%v", err)
+
+	_, err = svc.CreateVolume(ctx, &csi.CreateVolumeRequest{
+		Name:       "pvc-1",
+		Parameters: map[string]string{annotationSelectedNode: "node-1"},
+	})
+	require.Equal(t, codes.Unimplemented, grpcStatus.Code(err), "%v", err)
+
+	_, err = svc.ListVolumes(ctx, &csi.ListVolumesRequest{})
+	require.Equal(t, codes.Unimplemented, grpcStatus.Code(err))
+}
+
 // ─── StatusManager helper ────────────────────────────────────────────────────
 
 func TestService_StatusManager(t *testing.T) {
@@ -377,6 +506,54 @@ func TestListVolumes_NodeMode_NoVolumes(t *testing.T) {
 	resp, err := svc.ListVolumes(context.Background(), &csi.ListVolumesRequest{})
 	require.NoError(t, err)
 	require.Empty(t, resp.Entries)
+}
+
+func TestListVolumes_DynamicMountsAndPaging(t *testing.T) {
+	svc, _ := newNodeService(t)
+	ctx := context.Background()
+	cfg := svc.cfg.Get()
+	setStatus := func(dir, reference string) {
+		_, err := svc.sm.Set(filepath.Join(dir, "status.json"), status.Status{
+			VolumeName: "from-pod", MountID: "from-pod", Reference: reference,
+		})
+		require.NoError(t, err)
+	}
+	setStatus(cfg.GetVolumeDir("csi-dyn"), "")
+	setStatus(cfg.GetMountIDDirForDynamic("csi-dyn", "m1"), "ref-m1")
+	setStatus(cfg.GetMountIDDirForDynamic("csi-dyn", "m2"), "ref-m2")
+	require.NoError(t, os.MkdirAll(cfg.GetMountIDDirForDynamic("csi-dyn", "no-status"), 0755))
+	setStatus(cfg.GetVolumeDir("csi-empty"), "")
+	require.NoError(t, os.MkdirAll(cfg.GetModelsDirForDynamic("csi-empty"), 0755))
+	setStatus(cfg.GetVolumeDir("pvc-1"), "ref-pvc")
+
+	list := func(maxEntries int32, token string) ([]string, string) {
+		resp, err := svc.ListVolumes(ctx, &csi.ListVolumesRequest{MaxEntries: maxEntries, StartingToken: token})
+		require.NoError(t, err)
+		got := []string{}
+		for _, entry := range resp.Entries {
+			got = append(got, entry.Volume.VolumeId+"="+entry.Volume.VolumeContext[cfg.ParameterKeyReference()])
+		}
+		return got, resp.NextToken
+	}
+
+	all := []string{"csi-dyn/m1=ref-m1", "csi-dyn/m2=ref-m2", "pvc-1=ref-pvc"}
+	got, token := list(0, "")
+	require.Equal(t, all, got)
+	require.Empty(t, token)
+
+	got, token = list(2, "")
+	require.Equal(t, all[:2], got)
+	require.NotEmpty(t, token)
+	got, token = list(2, token)
+	require.Equal(t, all[2:], got)
+	require.Empty(t, token)
+
+	_, err := svc.ListVolumes(ctx, &csi.ListVolumesRequest{MaxEntries: -1})
+	require.Equal(t, codes.InvalidArgument, grpcStatus.Code(err))
+	for _, token := range []string{"x", "-1", "4"} {
+		_, err := svc.ListVolumes(ctx, &csi.ListVolumesRequest{StartingToken: token})
+		require.Equal(t, codes.Aborted, grpcStatus.Code(err), token)
+	}
 }
 
 // --- NewDynamicServerManager ---

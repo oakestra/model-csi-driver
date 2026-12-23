@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"fmt"
+	"net"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -91,7 +91,7 @@ func (s *Service) remoteCreateVolume(
 	parentSpan.SetAttributes(attribute.String("node_ip", nodeInfo.ip))
 	parentSpan.SetAttributes(attribute.String("node_hostname", nodeInfo.hostname))
 
-	addr := fmt.Sprintf("%s:%s", nodeInfo.ip, s.remoteGRPCPort)
+	addr := net.JoinHostPort(nodeInfo.ip, s.remoteGRPCPort)
 	logger.WithContext(ctx).Infof("calling remote grpc: %s", addr)
 
 	conn, err := grpc.NewClient(
@@ -170,7 +170,7 @@ func (s *Service) remoteDeleteVolume(
 	parentSpan.SetAttributes(attribute.String("volume_name", volumeID))
 	parentSpan.SetAttributes(attribute.String("node_ip", nodeIP))
 
-	addr := fmt.Sprintf("%s:%s", nodeIP, s.remoteGRPCPort)
+	addr := net.JoinHostPort(nodeIP, s.remoteGRPCPort)
 	logger.WithContext(ctx).Infof("calling remote grpc: %s", addr)
 
 	conn, err := grpc.NewClient(

@@ -40,7 +40,7 @@ func TestHook_GetProgress_SamplesInFlightBytes(t *testing.T) {
 	h.BeforePullLayer(small, manifest)
 
 	p := h.GetProgress()
-	require.Equal(t, int64(1100), p.TotalBytes, "duplicate digests count once")
+	require.Equal(t, int64(1100), p.TotalBytes, "a layer listed twice counts once")
 	require.Equal(t, int64(0), p.DownloadedBytes, "nothing written yet")
 
 	writeBytes(t, filepath.Join(outputDir, "weights/model.safetensors"), 400)
@@ -58,6 +58,66 @@ func TestHook_GetProgress_SamplesInFlightBytes(t *testing.T) {
 	p = h.GetProgress()
 	require.Equal(t, int64(1100), p.DownloadedBytes)
 	require.Equal(t, 2, p.Finished)
+	require.Equal(t, 2, p.Total)
+}
+
+func TestHook_GetProgress_IdenticalFiles(t *testing.T) {
+	h := NewHook(context.Background(), "")
+	a := layer("sha256:same", "a.txt", 5)
+	b := layer("sha256:same", "b.txt", 5)
+	manifest := ocispec.Manifest{Layers: []ocispec.Descriptor{a, b}}
+
+	for _, desc := range manifest.Layers {
+		h.BeforePullLayer(desc, manifest)
+	}
+	h.AfterPullLayer(a, nil)
+	progress := h.GetProgress()
+	require.Equal(t, "50% (5 B / 10 B, 1/2 layers)", progress.Summary())
+	h.AfterPullLayer(b, nil)
+	progress = h.GetProgress()
+	require.Equal(t, "100% (10 B / 10 B, 2/2 layers)", progress.Summary())
+}
+
+func TestHook_TrackLayers(t *testing.T) {
+	outputDir := t.TempDir()
+	h := NewHook(context.Background(), outputDir)
+	h.TrackLayers([]ocispec.Descriptor{layer("sha256:a", "a.txt", 10), layer("sha256:b", "b.txt", 10)})
+
+	writeBytes(t, filepath.Join(outputDir, "a.txt"), 5)
+	progress := h.GetProgress()
+	require.Equal(t, "25% (5 B / 20 B, 0/2 layers)", progress.Summary())
+
+	h.FinishTracked(errors.New("boom"))
+	progress = h.GetProgress()
+	require.Equal(t, 0, progress.Finished)
+	require.Equal(t, "boom", progress.Items[0].Error)
+
+	h.Reset()
+	progress = h.GetProgress()
+	require.Equal(t, "-", progress.Summary())
+	require.Empty(t, progress.Items)
+
+	h.TrackLayers([]ocispec.Descriptor{layer("sha256:a", "a.txt", 10)})
+	h.FinishTracked(nil)
+	progress = h.GetProgress()
+	require.Equal(t, "100% (10 B / 10 B, 1/1 layers)", progress.Summary())
+}
+
+func TestHook_Activity(t *testing.T) {
+	outputDir := t.TempDir()
+	h := NewHook(context.Background(), outputDir)
+	desc := layer("sha256:a", "", 1)
+	h.BeforePullLayer(desc, ocispec.Manifest{Layers: []ocispec.Descriptor{desc}})
+
+	// Neither a missing path nor the layer size hides that data arrives.
+	writeBytes(t, filepath.Join(outputDir, "dir/unpacked"), 7)
+	written, finished := h.Activity()
+	require.Equal(t, int64(7), written)
+	require.Equal(t, 0, finished)
+
+	h.AfterPullLayer(desc, nil)
+	_, finished = h.Activity()
+	require.Equal(t, 1, finished)
 }
 
 func TestHook_GetProgress_ClampsToLayerSize(t *testing.T) {

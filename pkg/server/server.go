@@ -59,6 +59,9 @@ func isSockListening(sockPath string) bool {
 type Server struct {
 	cfg *config.Config
 	svc *service.Service
+	// The listener outlives a config reload that removes the endpoint and its
+	// token, and must not start to accept everybody then.
+	authRequired bool
 }
 
 func NewServer(cfg *config.Config) (*Server, error) {
@@ -69,6 +72,8 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	return &Server{
 		cfg: cfg,
 		svc: svc,
+
+		authRequired: cfg.Get().ExternalCSIAuthorization != "",
 	}, nil
 }
 
@@ -88,8 +93,9 @@ func (server *Server) tokenAuthInterceptor(
 	}
 
 	tokens := md[authTokenKey]
-	if server.cfg.Get().ExternalCSIAuthorization != "" &&
-		(len(tokens) == 0 || strings.TrimSpace(tokens[0]) != server.cfg.Get().ExternalCSIAuthorization) {
+	token := server.cfg.Get().ExternalCSIAuthorization
+	if (server.authRequired || token != "") &&
+		(token == "" || len(tokens) == 0 || strings.TrimSpace(tokens[0]) != token) {
 		return nil, status.Errorf(codes.Unauthenticated, "Invalid token")
 	}
 
@@ -116,6 +122,14 @@ func (server *Server) Run(ctx context.Context) error {
 				err := errors.Errorf("CSI socket %s is already listening", endpoint.Path)
 				return err
 			}
+		}
+	}
+
+	if server.cfg.Get().IsNodeMode() {
+		// Before anything is served, see RecoverServers. The other volumes
+		// still work if this fails, so it is no reason to exit.
+		if err := server.svc.DynamicServerManager.RecoverServers(ctx); err != nil {
+			logger.WithContext(ctx).WithError(err).Errorf("recover dynamic http servers")
 		}
 	}
 
@@ -177,20 +191,8 @@ func (server *Server) Run(ctx context.Context) error {
 	}))
 
 	if server.cfg.Get().MetricsAddr != "" {
-		eg.Go(withFatalError(func() error {
-			metricsAddr := metrics.GetAddrByEnv(server.cfg.Get().MetricsAddr, false)
-			metricServer, err := metrics.NewServer(metricsAddr)
-			if err != nil {
-				return errors.Wrap(err, "create metrics server")
-			}
-			logger.WithContext(ctx).Infof("serving metrics server on %s", metricsAddr)
-			go metricServer.Serve(ctx.Done())
-			return nil
-		}))
-
-		if envPodIP := os.Getenv(metrics.EnvPodIP); envPodIP != "" {
+		for _, metricsAddr := range metrics.ListenAddrs(server.cfg.Get().MetricsAddr) {
 			eg.Go(withFatalError(func() error {
-				metricsAddr := metrics.GetAddrByEnv(server.cfg.Get().MetricsAddr, true)
 				metricServer, err := metrics.NewServer(metricsAddr)
 				if err != nil {
 					return errors.Wrap(err, "create metrics server")
@@ -204,6 +206,9 @@ func (server *Server) Run(ctx context.Context) error {
 
 	if server.cfg.Get().IsNodeMode() {
 		if server.cfg.Get().ExternalCSIEndpoint != "" {
+			if server.cfg.Get().ExternalCSIAuthorization == "" {
+				logger.WithContext(ctx).Warnf("external_csi_authorization is empty, anyone who can reach %s can create and delete volumes", server.cfg.Get().ExternalCSIEndpoint)
+			}
 			eg.Go(withFatalError(func() error {
 				endpoint, err := url.Parse(server.cfg.Get().ExternalCSIEndpoint)
 				if err != nil {
@@ -232,10 +237,6 @@ func (server *Server) Run(ctx context.Context) error {
 		// nolint:staticcheck
 		if server.cfg.Get().DynamicCSIEndpoint != "" {
 			eg.Go(withFatalError(func() error {
-				if err := server.svc.DynamicServerManager.RecoverServers(context.Background()); err != nil {
-					return errors.Wrap(err, "recover dynamic http servers")
-				}
-
 				// Deprecated: use DynamicServerManager to manage dynamic csi.sock servers,
 				// keep this for backward compatibility.
 				// nolint:staticcheck
@@ -244,7 +245,7 @@ func (server *Server) Run(ctx context.Context) error {
 					return errors.Wrap(err, "parse dynamic csi endpoint")
 				}
 				if endpoint.Path != "" {
-					_, err = server.svc.DynamicServerManager.CreateServer(context.Background(), endpoint.Path)
+					_, err = server.svc.DynamicServerManager.CreateServer(context.Background(), endpoint.Path, "")
 					if err != nil {
 						return errors.Wrap(err, "create dynamic http server")
 					}

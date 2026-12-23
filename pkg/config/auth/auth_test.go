@@ -135,11 +135,6 @@ func TestFromDockerConfig_WithDockerConfigFile(t *testing.T) {
 	configContent := fmt.Sprintf(`{"auths":{"registry.test.io":{"auth":"%s"}}}`, auth)
 	require.NoError(t, os.WriteFile(dockerConfigPath, []byte(configContent), 0600))
 
-	// Reset cache for this host.
-	keyChainCache.mutex.Lock()
-	delete(keyChainCache.data, "registry.test.io")
-	keyChainCache.mutex.Unlock()
-
 	t.Setenv("DOCKER_CONFIG", tmpDir)
 
 	kc, err := FromDockerConfig("registry.test.io")
@@ -148,13 +143,25 @@ func TestFromDockerConfig_WithDockerConfigFile(t *testing.T) {
 	require.Equal(t, "pass1", kc.Password)
 }
 
-func TestFromDockerConfig_MissingConfigFile(t *testing.T) {
-	// Reset cache for host.
-	host := "missing.registry.io"
-	keyChainCache.mutex.Lock()
-	delete(keyChainCache.data, host)
-	keyChainCache.mutex.Unlock()
+func TestFromDockerConfig_PicksUpChanges(t *testing.T) {
+	tmpDir := t.TempDir()
+	dockerConfigPath := filepath.Join(tmpDir, "config.json")
+	t.Setenv("DOCKER_CONFIG", tmpDir)
 
+	for _, tt := range []struct{ content, scheme string }{
+		{`{"auths":{}}`, ""},
+		{`{"auths":{"registry.reload.io":{"serverscheme":"http"}}}`, "http"},
+		{`{"auths":{"registry.reload.io":{"serverscheme":"https"}}}`, "https"},
+	} {
+		require.NoError(t, os.WriteFile(dockerConfigPath, []byte(tt.content), 0600))
+		kc, err := FromDockerConfig("registry.reload.io")
+		require.NoError(t, err)
+		require.Equal(t, tt.scheme, kc.ServerScheme)
+	}
+}
+
+func TestFromDockerConfig_MissingConfigFile(t *testing.T) {
+	host := "missing.registry.io"
 	t.Setenv("DOCKER_CONFIG", "/nonexistent/dir")
 	_, err := FromDockerConfig(host)
 	require.Error(t, err)
@@ -167,12 +174,6 @@ func TestFromDockerConfig_DockerHubConversion(t *testing.T) {
 	auth := base64.StdEncoding.EncodeToString([]byte("dockeruser:dockerpass"))
 	configContent := fmt.Sprintf(`{"auths":{"%s":{"auth":"%s"}}}`, dockerHost, auth)
 	require.NoError(t, os.WriteFile(dockerConfigPath, []byte(configContent), 0600))
-
-	// Clear cache.
-	keyChainCache.mutex.Lock()
-	delete(keyChainCache.data, dockerHost)
-	delete(keyChainCache.data, convertedDockerHost)
-	keyChainCache.mutex.Unlock()
 
 	t.Setenv("DOCKER_CONFIG", tmpDir)
 
@@ -188,10 +189,6 @@ func TestGetKeyChainByRef_Valid(t *testing.T) {
 	auth := base64.StdEncoding.EncodeToString([]byte("refuser:refpass"))
 	configContent := fmt.Sprintf(`{"auths":{"ghcr.io":{"auth":"%s"}}}`, auth)
 	require.NoError(t, os.WriteFile(dockerConfigPath, []byte(configContent), 0600))
-
-	keyChainCache.mutex.Lock()
-	delete(keyChainCache.data, "ghcr.io")
-	keyChainCache.mutex.Unlock()
 
 	t.Setenv("DOCKER_CONFIG", tmpDir)
 

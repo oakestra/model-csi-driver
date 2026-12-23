@@ -66,6 +66,13 @@ func (b *MountBuilder) RBind() BindFrom {
 	return b
 }
 
+// RemountReadOnly makes an existing bind mount read-only. The kernel ignores
+// "ro" on the initial bind mount, so this takes a second mount call.
+func (b *MountBuilder) RemountReadOnly() MountPointer {
+	b.args = append(b.args, "-o", "remount,bind,ro")
+	return b
+}
+
 func (b *MountBuilder) From(path string) MountPointer {
 	b.args = append(b.args, path)
 	return b
