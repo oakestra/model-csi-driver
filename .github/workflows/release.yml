@@ -64,9 +64,14 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
       - name: Update chart version
+        env:
+          TAG: ${{ steps.extract_tag.outputs.tag }}
         run: |
-          TAG=$(echo ${{ steps.extract_tag.outputs.tag }} | sed 's/^v//')
-          sed -i "s/VERSION/${TAG}/g" charts/${CHART_NAME}/Chart.yaml
+          # appVersion is the default image tag, and images are pushed with the "v".
+          sed -i \
+            -e "s/^version: .*/version: \"${TAG#v}\"/" \
+            -e "s/^appVersion: .*/appVersion: \"${TAG}\"/" \
+            "charts/${CHART_NAME}/Chart.yaml"
 
       - name: Helm registry login
         run: |

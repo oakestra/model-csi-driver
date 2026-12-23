@@ -20,7 +20,7 @@ pull_config:
   proxy_url: http://127.0.0.1:4001
   # Maximum number of concurrent downloads (model layers).
   concurrency: 5
-  # Per-layer download timeout in seconds, use 0 value to disable timeout.
+  # Abort a pull when no bytes arrive for this many seconds.
   pull_layer_timeout_in_seconds: 300
   # dragonfly_endpoint: unix:///var/run/dragonfly/dfdaemon.sock
   # Containerd-style hosts directory used to find registry mirrors.
