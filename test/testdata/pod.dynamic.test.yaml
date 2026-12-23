@@ -12,12 +12,15 @@ spec:
     - -ec
     - |
       test -S /model-csi/csi/csi.sock
-      # The volume must be read-only although the volumeMount is not: the
-      # driver relies on pods not being able to plant symlinks here.
-      if touch /model-csi/models/planted; then
-        echo "dynamic volume is writable"
-        exit 1
-      fi
+      test -s /model-csi/status.json
+      # Must be read-only although the volumeMount is not: the driver relies on
+      # pods not being able to plant symlinks here.
+      for dir in /model-csi /model-csi/models /model-csi/csi; do
+        if touch "$dir/planted"; then
+          echo "$dir is writable"
+          exit 1
+        fi
+      done
     volumeMounts:
       - name: model-volume
         mountPath: /model-csi

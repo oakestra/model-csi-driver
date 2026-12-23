@@ -29,6 +29,8 @@ func newGatedNodeService(t *testing.T) (*Service, *gatedPuller) {
 // failOn makes a mount fail if its command contains it.
 func recordMounts(t *testing.T, failOn string) *[]string {
 	t.Helper()
+	// Without real mounts, files stay behind in the staging dir.
+	t.Setenv("TMPDIR", t.TempDir())
 	calls := &[]string{}
 	patches := gomonkey.ApplyFunc(mounter.Mount, func(ctx context.Context, builder mounter.Builder) error {
 		cmd, err := builder.Build()
@@ -62,34 +64,62 @@ func TestNodePublishVolumeDynamic_MountsReadOnly(t *testing.T) {
 	defer func() {
 		_ = svc.DynamicServerManager.CloseServer(context.Background(), svc.cfg.Get().GetCSISockPathForDynamic("csi-ro"))
 	}()
-	// The mount has to be read-only before it gets to the target, a remount
-	// of the target would not reach the host.
-	require.Len(t, *calls, 4)
-	require.Contains(t, (*calls)[0], "--rbind|"+svc.cfg.Get().GetVolumeDir("csi-ro"))
-	require.Contains(t, (*calls)[1], "remount,bind,ro")
-	require.NotContains(t, (*calls)[1], target)
-	require.Contains(t, (*calls)[2], "--rbind")
-	require.Contains(t, (*calls)[2], target)
-	require.Contains(t, (*calls)[3], "umount ")
+	volumeDir := svc.cfg.Get().GetVolumeDir("csi-ro")
+	wants := []string{
+		"tmpfs",
+		"--bind|" + filepath.Join(volumeDir, "models"), "remount,bind,ro",
+		"--bind|" + filepath.Join(volumeDir, "csi"), "remount,bind,ro",
+		"remount,ro",
+		"--rbind",
+		"umount ",
+	}
+	require.Len(t, *calls, len(wants))
+	for i, want := range wants {
+		require.Contains(t, (*calls)[i], want)
+		// A remount of the target would not reach the host.
+		require.Equal(t, want == "--rbind", strings.Contains((*calls)[i], target))
+	}
 }
 
-func TestNodePublishVolumeDynamic_FailedRemountIsUnmounted(t *testing.T) {
-	svc, _ := newNodeService(t)
-	calls := recordMounts(t, "remount")
-	target := t.TempDir()
+func TestNodePublishVolumeDynamic_FailedMountIsCleanedUp(t *testing.T) {
+	// The keys must not contain the values, they are part of the temp paths.
+	for name, failOn := range map[string]string{
+		"tmpfs": "size=", "dir": "--bind", "dir flags": "remount,bind,ro", "root flags": "remount,ro", "target": "--rbind",
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, _ := newNodeService(t)
+			calls := recordMounts(t, failOn)
 
-	// The unmount has to work even if the request is what ended.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := svc.nodePublishVolumeDynamicForRootMount(ctx, "csi-ro", target)
-	require.Error(t, err)
-	defer func() {
-		_ = svc.DynamicServerManager.CloseServer(context.Background(), svc.cfg.Get().GetCSISockPathForDynamic("csi-ro"))
-	}()
-	require.Contains(t, (*calls)[len(*calls)-1], "umount ")
-	for _, call := range *calls {
-		require.NotContains(t, call, target, "a writable mount must never get to the target")
+			// The unmount has to work even if the request is what ended.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := svc.nodePublishVolumeDynamicForRootMount(ctx, "csi-ro", t.TempDir())
+			require.Error(t, err)
+			defer func() {
+				_ = svc.DynamicServerManager.CloseServer(context.Background(), svc.cfg.Get().GetCSISockPathForDynamic("csi-ro"))
+			}()
+			last := len(*calls) - 1
+			if name == "tmpfs" {
+				require.Zero(t, last, "nothing to unmount")
+				return
+			}
+			require.Contains(t, (*calls)[last], "umount ")
+			require.Contains(t, (*calls)[last-1], failOn, "nothing may be mounted after a failure")
+		})
 	}
+}
+
+func TestNodePublishVolumeDynamic_InvalidVolumeDir(t *testing.T) {
+	svc, _ := newNodeService(t)
+	recordMounts(t, "")
+	volumeDir := svc.cfg.Get().GetVolumeDir("csi-file")
+	require.NoError(t, os.MkdirAll(filepath.Dir(volumeDir), 0755))
+	require.NoError(t, os.WriteFile(volumeDir, nil, 0644))
+
+	_, err := svc.nodePublishVolumeDynamicForRootMount(context.Background(), "csi-file", t.TempDir())
+	require.ErrorContains(t, err, "create source models dir")
+	require.Error(t, mountDynamicVolume(context.Background(), volumeDir, t.TempDir()))
+	require.Error(t, svc.worker.DeleteVolumeMounts(context.Background(), "csi-file"))
 }
 
 // The external endpoint's requests are not canceled by closing csi.sock.

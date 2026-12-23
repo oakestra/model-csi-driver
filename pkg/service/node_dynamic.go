@@ -18,15 +18,22 @@ import (
 
 const cleanupUMountTimeout = 10 * time.Second
 
-// mountReadOnly bind mounts sourceDir to targetPath. Containers must not be
-// able to plant symlinks that the driver, which is privileged and works on
-// sourceDir, would then follow. Connecting to csi.sock still works on a
-// read-only mount.
+// tmpfsSize is plenty for the two mount points and status.json.
+const tmpfsSize = "1048576"
+
+// mountDynamicVolume makes sourceDir visible at targetPath, read-only.
+// Containers must not be able to plant symlinks that the driver, which is
+// privileged and works on sourceDir, would then follow. Connecting to csi.sock
+// still works on a read-only mount.
 //
-// Remounting targetPath itself is not enough: mounts propagate to the host,
-// where the container runtime picks them up, but later remounts don't. So the
-// mount is made read-only in a staging dir first, and copied from there.
-func mountReadOnly(ctx context.Context, sourceDir, targetPath string) error {
+// A read-only bind mount is not enough. Unless the volumeMount is readOnly, the
+// container runtime clears the flag of the mount it gets, but not of those
+// below it. So the top level is a tmpfs whose superblock is read-only, with
+// the dirs of the volume mounted into it.
+//
+// It is put together in a staging dir: mounts propagate to the host, where the
+// container runtime picks them up, but later remounts don't.
+func mountDynamicVolume(ctx context.Context, sourceDir, targetPath string) error {
 	stagingDir, err := os.MkdirTemp("", "model-csi-staging-")
 	if err != nil {
 		return errors.Wrap(err, "create staging dir")
@@ -34,7 +41,7 @@ func mountReadOnly(ctx context.Context, sourceDir, targetPath string) error {
 	// Never RemoveAll: if the unmount failed, that would delete the volume.
 	defer func() { _ = os.Remove(stagingDir) }()
 
-	if err := mounter.Mount(ctx, mounter.NewBuilder().RBind().From(sourceDir).MountPoint(stagingDir)); err != nil {
+	if err := mounter.Mount(ctx, mounter.NewBuilder().Tmpfs().Size(tmpfsSize).MountPoint(stagingDir)); err != nil {
 		return errors.Wrap(err, "mount staging dir")
 	}
 	defer func() {
@@ -45,10 +52,33 @@ func mountReadOnly(ctx context.Context, sourceDir, targetPath string) error {
 			logger.WithContext(ctx).WithError(err).Errorf("unmount staging dir: %s", stagingDir)
 		}
 	}()
+	if err := os.Chmod(stagingDir, 0755); err != nil {
+		return errors.Wrap(err, "chmod staging dir")
+	}
 
-	if err := mounter.Mount(ctx, mounter.NewBuilder().RemountReadOnly().MountPoint(stagingDir)); err != nil {
+	// model-csi-cli reads the volume name from it. The driver doesn't change it
+	// after publishing, so a copy is fine.
+	statusBytes, err := os.ReadFile(filepath.Join(sourceDir, "status.json"))
+	if err != nil {
+		return errors.Wrap(err, "read volume status")
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "status.json"), statusBytes, 0644); err != nil {
+		return errors.Wrap(err, "copy volume status")
+	}
+
+	for _, name := range []string{"models", "csi"} {
+		dir := filepath.Join(stagingDir, name)
+		if err := mounter.Mount(ctx, mounter.NewBuilder().Bind().From(filepath.Join(sourceDir, name)).MountPoint(dir)); err != nil {
+			return errors.Wrapf(err, "mount %s dir", name)
+		}
+		if err := mounter.Mount(ctx, mounter.NewBuilder().RemountReadOnly().MountPoint(dir)); err != nil {
+			return errors.Wrapf(err, "remount %s dir read-only", name)
+		}
+	}
+	if err := mounter.Mount(ctx, mounter.NewBuilder().RemountFSReadOnly().MountPoint(stagingDir)); err != nil {
 		return errors.Wrap(err, "remount staging dir read-only")
 	}
+
 	if err := mounter.Mount(ctx, mounter.NewBuilder().RBind().From(stagingDir).MountPoint(targetPath)); err != nil {
 		return errors.Wrap(err, "mount target")
 	}
@@ -76,8 +106,8 @@ func (s *Service) nodePublishVolumeDynamicForRootMount(ctx context.Context, volu
 		return nil, status.Error(codes.Internal, errors.Wrap(err, "create volume status").Error())
 	}
 
-	if err = mountReadOnly(ctx, sourceVolumeDir, targetPath); err != nil {
-		return nil, status.Error(codes.Internal, errors.Wrapf(err, "bind mount %s to target", sourceVolumeDir).Error())
+	if err = mountDynamicVolume(ctx, sourceVolumeDir, targetPath); err != nil {
+		return nil, status.Error(codes.Internal, errors.Wrapf(err, "mount %s to target", sourceVolumeDir).Error())
 	}
 
 	return &csi.NodePublishVolumeResponse{}, nil

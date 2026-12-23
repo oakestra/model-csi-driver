@@ -107,3 +107,10 @@ func TestMountBuilder_Size_Capped(t *testing.T) {
 	// Size should be capped at 2*1024*1024*1024 = 2147483648
 	require.Contains(t, cmd.String(), "2147483648")
 }
+
+func TestMountBuilder_RemountFSReadOnly_Build(t *testing.T) {
+	target := t.TempDir()
+	cmd, err := NewBuilder().RemountFSReadOnly().MountPoint(target).Build()
+	require.NoError(t, err)
+	require.Equal(t, []string{"-o", "remount,ro", target}, cmd.args)
+}

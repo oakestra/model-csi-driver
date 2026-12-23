@@ -73,6 +73,13 @@ func (b *MountBuilder) RemountReadOnly() MountPointer {
 	return b
 }
 
+// RemountFSReadOnly makes the whole filesystem read-only and not just one mount
+// of it. That can't be undone through another bind mount.
+func (b *MountBuilder) RemountFSReadOnly() MountPointer {
+	b.args = append(b.args, "-o", "remount,ro")
+	return b
+}
+
 func (b *MountBuilder) From(path string) MountPointer {
 	b.args = append(b.args, path)
 	return b
