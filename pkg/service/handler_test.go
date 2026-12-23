@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/modelpack/modctl/pkg/backend"
 	"github.com/modelpack/model-csi-driver/pkg/config"
+	modelStatus "github.com/modelpack/model-csi-driver/pkg/status"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
@@ -79,6 +81,16 @@ func TestHandleError_Internal(t *testing.T) {
 	require.Equal(t, ERR_CODE_INTERNAL, resp.Code)
 }
 
+func TestHandleError_AlreadyExists(t *testing.T) {
+	c, rec := newEchoContext(t, "")
+	_ = handleError(c, grpcStatus.Error(codes.AlreadyExists, "conflict"))
+	require.Equal(t, http.StatusConflict, rec.Code)
+
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, ERR_CODE_CONFLICT, resp.Code)
+}
+
 // --- DynamicServerHandler ---
 
 func newHandler(t *testing.T) (*DynamicServerHandler, *Service) {
@@ -136,6 +148,19 @@ func TestDynamicServerHandler_CreateVolume_CreatesVolume(t *testing.T) {
 	_ = h.CreateVolume(c)
 	// Either Created (201) or error from localCreateVolume (e.g. InvalidArgument > 400)
 	require.Contains(t, []int{http.StatusCreated, http.StatusBadRequest, http.StatusInternalServerError}, rec.Code)
+}
+
+func TestDynamicServerHandler_CreateVolume_MountIDConflict(t *testing.T) {
+	svc, _ := newNodeService(t)
+	h := &DynamicServerHandler{cfg: svc.cfg, svc: svc}
+	statusPath := filepath.Join(svc.cfg.Get().GetMountIDDirForDynamic("csi-vol", "m1"), "status.json")
+	_, err := svc.sm.Set(statusPath, modelStatus.Status{Reference: "test/model:v1", State: modelStatus.StatePullSucceeded})
+	require.NoError(t, err)
+
+	c, rec := newHandlerContextWithParam(t, http.MethodPost, "/", `{"mount_id":"m1","reference":"test/model:v2"}`,
+		[]string{"volume_name"}, []string{"csi-vol"})
+	_ = h.CreateVolume(c)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 }
 
 func TestDynamicServerHandler_GetVolume_InvalidVolumeName(t *testing.T) {
@@ -201,8 +226,7 @@ func TestDynamicServerHandler_ListVolumes_EmptyDir(t *testing.T) {
 	c, rec := newHandlerContextWithParam(t, http.MethodGet, "/", "",
 		[]string{"volume_name"}, []string{"my-volume"})
 	_ = h.ListVolumes(c)
-	// Non-existent models dir → error
-	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 func TestDynamicServerHandler_GetArtifact_InvalidReference(t *testing.T) {

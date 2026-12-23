@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 	"github.com/modelpack/model-csi-driver/pkg/config"
 	"github.com/modelpack/model-csi-driver/pkg/logger"
 	"github.com/modelpack/model-csi-driver/pkg/utils"
@@ -20,14 +22,22 @@ const (
 	ERR_CODE_INTERNAL                = "INTERNAL"
 	ERR_CODE_NOT_FOUND               = "NOT_FOUND"
 	ERR_CODE_INSUFFICIENT_DISK_QUOTA = "INSUFFICIENT_DISK_QUOTA"
+	ERR_CODE_CONFLICT                = "CONFLICT"
+)
+
+const (
+	// Pods talk to this server, so bound what they can make the driver buffer.
+	maxRequestBodySize       = "1M"
+	requestReadHeaderTimeout = 10 * time.Second
 )
 
 type DynamicServer struct {
-	cfg      *config.Config
-	echo     *echo.Echo
-	svc      *Service
-	server   *http.Server
-	listener net.Listener
+	cfg        *config.Config
+	echo       *echo.Echo
+	svc        *Service
+	server     *http.Server
+	listener   net.Listener
+	volumeName string
 }
 
 type ErrorResponse struct {
@@ -51,7 +61,10 @@ func NewDynamicServerManager(cfg *config.Config, svc *Service) *DynamicServerMan
 	}
 }
 
-func (m *DynamicServerManager) CreateServer(ctx context.Context, sockPath string) (*DynamicServer, error) {
+// CreateServer serves the mount API on sockPath, limited to volumeName. An
+// empty volumeName allows access to all volumes, which only the deprecated
+// shared csi.sock needs.
+func (m *DynamicServerManager) CreateServer(ctx context.Context, sockPath, volumeName string) (*DynamicServer, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
@@ -61,7 +74,7 @@ func (m *DynamicServerManager) CreateServer(ctx context.Context, sockPath string
 		delete(m.servers, sockPath)
 	}
 
-	server, err := newDynamicServer(ctx, m.cfg, m.svc, sockPath)
+	server, err := newDynamicServer(ctx, m.cfg, m.svc, sockPath, volumeName)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create http server on sock: %s", sockPath)
 	}
@@ -104,6 +117,10 @@ func (m *DynamicServerManager) CloseServer(ctx context.Context, sockPath string)
 	return nil
 }
 
+// RecoverServers recreates the servers of the volumes on disk after a restart
+// of the driver. Problems with a single volume are only logged. It must finish
+// before volumes are published or unpublished, otherwise it could replace a
+// server that was just created or bring back a volume dir being removed.
 func (m *DynamicServerManager) RecoverServers(ctx context.Context) error {
 	volumesDir := m.cfg.Get().GetVolumesDir()
 	volumeDirs, err := os.ReadDir(volumesDir)
@@ -115,14 +132,20 @@ func (m *DynamicServerManager) RecoverServers(ctx context.Context) error {
 	}
 
 	for _, volumeDir := range volumeDirs {
+		if !volumeDir.IsDir() {
+			continue
+		}
 		volumeName := volumeDir.Name()
 		csiSockDir := m.cfg.Get().GetCSISockDirForDynamic(volumeName)
-		csiSockDirStat, err := os.Stat(csiSockDir)
+		// Lstat, because pods could write to volumes mounted by older driver
+		// versions and point this dir somewhere else.
+		csiSockDirStat, err := os.Lstat(csiSockDir)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return errors.Wrapf(err, "stat dynamic csi sock dir: %s", csiSockDir)
+			logger.WithContext(ctx).WithError(err).Errorf("stat dynamic csi sock dir: %s", csiSockDir)
+			continue
 		}
 		if !csiSockDirStat.IsDir() {
 			continue
@@ -130,7 +153,8 @@ func (m *DynamicServerManager) RecoverServers(ctx context.Context) error {
 		volumeDir := m.cfg.Get().GetVolumeDirForDynamic(volumeName)
 		sameDevice, err := utils.IsInSameDevice(volumeDir, csiSockDir)
 		if err != nil {
-			return errors.Wrapf(err, "check same device for volume dir: %s", volumeDir)
+			logger.WithContext(ctx).WithError(err).Errorf("check same device for volume dir: %s", volumeDir)
+			continue
 		}
 		if !sameDevice {
 			// Deprecated: use DynamicServerManager to manage dynamic csi.sock servers,
@@ -138,7 +162,7 @@ func (m *DynamicServerManager) RecoverServers(ctx context.Context) error {
 			logger.WithContext(ctx).Infof("skip recover dynamic csi server on different device: %s", csiSockDir)
 			continue
 		}
-		if _, err := m.CreateServer(ctx, m.cfg.Get().GetCSISockPathForDynamic(volumeName)); err != nil {
+		if _, err := m.CreateServer(ctx, m.cfg.Get().GetCSISockPathForDynamic(volumeName), volumeName); err != nil {
 			logger.WithContext(ctx).WithError(err).Errorf("recover dynamic csi server on: %s", csiSockDir)
 		} else {
 			logger.WithContext(ctx).Infof("recovered dynamic csi server on: %s", csiSockDir)
@@ -149,7 +173,7 @@ func (m *DynamicServerManager) RecoverServers(ctx context.Context) error {
 }
 
 func newDynamicServer(
-	ctx context.Context, cfg *config.Config, svc *Service, sockPath string,
+	ctx context.Context, cfg *config.Config, svc *Service, sockPath, volumeName string,
 ) (*DynamicServer, error) {
 	if err := utils.EnsureSockNotExists(ctx, sockPath); err != nil {
 		return nil, errors.Wrapf(err, "ensure socket not exists: %s", sockPath)
@@ -175,6 +199,7 @@ func newDynamicServer(
 	}
 
 	echo := echo.New()
+	echo.Use(middleware.BodyLimit(maxRequestBodySize))
 
 	return &DynamicServer{
 		echo: echo,
@@ -182,21 +207,26 @@ func newDynamicServer(
 		svc:  svc,
 		server: &http.Server{
 			Handler: echo,
+			// No read or write timeout: creating a mount blocks for the
+			// whole pull.
+			ReadHeaderTimeout: requestReadHeaderTimeout,
 		},
-		listener: listener,
+		listener:   listener,
+		volumeName: volumeName,
 	}, nil
 }
 
 func (s *DynamicServer) serve() error {
 	handler := &DynamicServerHandler{
-		cfg: s.cfg,
-		svc: s.svc,
+		cfg:        s.cfg,
+		svc:        s.svc,
+		volumeName: s.volumeName,
 	}
 
-	s.echo.POST("/api/v1/volumes/:volume_name/mounts", handler.CreateVolume)
-	s.echo.GET("/api/v1/volumes/:volume_name/mounts/:mount_id", handler.GetVolume)
-	s.echo.DELETE("/api/v1/volumes/:volume_name/mounts/:mount_id", handler.DeleteVolume)
-	s.echo.GET("/api/v1/volumes/:volume_name/mounts", handler.ListVolumes)
+	s.echo.POST("/api/v1/volumes/:volume_name/mounts", handler.CreateVolume, handler.checkVolumeAccess)
+	s.echo.GET("/api/v1/volumes/:volume_name/mounts/:mount_id", handler.GetVolume, handler.checkVolumeAccess)
+	s.echo.DELETE("/api/v1/volumes/:volume_name/mounts/:mount_id", handler.DeleteVolume, handler.checkVolumeAccess)
+	s.echo.GET("/api/v1/volumes/:volume_name/mounts", handler.ListVolumes, handler.checkVolumeAccess)
 
 	s.echo.GET("/api/v1/artifacts/:reference", handler.GetArtifact)
 

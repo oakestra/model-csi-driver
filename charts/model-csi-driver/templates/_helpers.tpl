@@ -60,3 +60,48 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Driver settings that are only read at startup, empty if none is set
+*/}}
+{{- define "model-csi-driver.listenerConfig" -}}
+{{- with .Values.config.metricsAddr }}
+metrics_addr: {{ . | quote }}
+{{- end }}
+{{- with .Values.config.externalCSIEndpoint }}
+external_csi_endpoint: {{ . | quote }}
+{{- end }}
+{{- with .Values.config.traceEndpoint }}
+trace_endpoint: {{ . | quote }}
+{{- end }}
+{{- with .Values.config.pprofAddr }}
+pprof_addr: {{ . | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Host directory of the Dragonfly socket, empty if there is none to mount or if
+rootDir or volumeMounts already covers it (a duplicate mountPath is rejected)
+*/}}
+{{- define "model-csi-driver.dragonflyDir" -}}
+{{- with (.Values.config.pullConfig).dragonfly_endpoint }}
+{{- $path := (urlParse .).path }}
+{{- if not $path }}
+{{- fail (printf "config.pullConfig.dragonfly_endpoint %q must be a socket URL such as unix:///var/run/dragonfly/dfdaemon.sock" .) }}
+{{- end }}
+{{- $dir := dir $path }}
+{{- if eq $dir "/" }}
+{{- fail (printf "config.pullConfig.dragonfly_endpoint %q must not be directly in /, its directory is mounted from the host" .) }}
+{{- end }}
+{{- $rootDir := clean $.Values.config.rootDir }}
+{{- $covered := or (eq $dir $rootDir) (hasPrefix (printf "%s/" $rootDir) $dir) }}
+{{- range $.Values.volumeMounts }}
+{{- if eq (clean .mountPath) $dir }}
+{{- $covered = true }}
+{{- end }}
+{{- end }}
+{{- if not $covered }}
+{{- $dir }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -64,10 +64,13 @@ func newGatedWorker(t *testing.T, pullErr error) (*Worker, *gatedPuller) {
 
 func waitForPullDone(t *testing.T, worker *Worker, volumeName string) {
 	t.Helper()
-	_, contextKey := pullKeys(volumeName, "")
+	inflightKey, contextKey := pullKeys(volumeName, "")
 	require.Eventually(t, func() bool {
 		return worker.contextMap.Get(contextKey) == nil
 	}, 5*time.Second, 10*time.Millisecond)
+	// The cleanup of a failed pull comes after that. Joining it makes sure that
+	// no goroutine is left when gomonkey rewrites code, which crashes the test.
+	_, _, _ = worker.inflight.Do(inflightKey, func() (interface{}, error) { return nil, nil })
 }
 
 func TestPullModelDetached_Success(t *testing.T) {
@@ -76,7 +79,7 @@ func TestPullModelDetached_Success(t *testing.T) {
 	volumeName := "csi-detached-ok"
 	modelDir := worker.cfg.Get().GetModelDir(volumeName)
 
-	require.NoError(t, worker.PullModelDetached(context.Background(), volumeName, "test/model:latest", modelDir, false, nil))
+	require.NoError(t, worker.PullModelDetached(context.Background(), volumeName, "test/model:latest", modelDir, false, false, nil))
 
 	st, err := worker.sm.Get(filepath.Join(worker.cfg.Get().GetVolumeDir(volumeName), "status.json"))
 	require.NoError(t, err)
@@ -91,7 +94,7 @@ func TestPullModelDetached_OutlivesRequestAndIsReused(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err := worker.PullModelDetached(ctx, volumeName, reference, modelDir, false, nil)
+	err := worker.PullModelDetached(ctx, volumeName, reference, modelDir, false, false, nil)
 	require.ErrorIs(t, err, ErrPullInProgress)
 	require.False(t, p.canceled.Load(), "pull must not be canceled with the request")
 
@@ -99,7 +102,7 @@ func TestPullModelDetached_OutlivesRequestAndIsReused(t *testing.T) {
 	waitForPullDone(t, worker, volumeName)
 
 	// The retry after the pull finished must reuse it, not download again.
-	require.NoError(t, worker.PullModelDetached(context.Background(), volumeName, reference, modelDir, false, nil))
+	require.NoError(t, worker.PullModelDetached(context.Background(), volumeName, reference, modelDir, false, false, nil))
 	require.Equal(t, int32(1), p.pulls.Load())
 }
 
@@ -111,11 +114,11 @@ func TestPullModelDetached_RetryJoinsInflightPull(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, reference, modelDir, false, nil), ErrPullInProgress)
+	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, reference, modelDir, false, false, nil), ErrPullInProgress)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- worker.PullModelDetached(context.Background(), volumeName, reference, modelDir, false, nil)
+		done <- worker.PullModelDetached(context.Background(), volumeName, reference, modelDir, false, false, nil)
 	}()
 	close(p.release)
 
@@ -134,7 +137,7 @@ func TestPullModelDetached_FailureCleansUp(t *testing.T) {
 	volumeName := "csi-detached-fail"
 	modelDir := worker.cfg.Get().GetModelDir(volumeName)
 
-	err := worker.PullModelDetached(context.Background(), volumeName, "test/model:latest", modelDir, false, nil)
+	err := worker.PullModelDetached(context.Background(), volumeName, "test/model:latest", modelDir, false, false, nil)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrPullInProgress)
 
@@ -149,7 +152,7 @@ func TestPullModelDetached_FailureWithoutWaiterCleansUp(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, "test/model:latest", modelDir, false, nil), ErrPullInProgress)
+	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, "test/model:latest", modelDir, false, false, nil), ErrPullInProgress)
 
 	close(p.release)
 	require.Eventually(t, func() bool {
@@ -165,7 +168,7 @@ func TestPullModelDetached_DeleteModelCancelsPull(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, "test/model:latest", modelDir, false, nil), ErrPullInProgress)
+	require.ErrorIs(t, worker.PullModelDetached(ctx, volumeName, "test/model:latest", modelDir, false, false, nil), ErrPullInProgress)
 
 	require.NoError(t, worker.DeleteModel(context.Background(), true, volumeName, ""))
 	require.True(t, p.canceled.Load())
@@ -176,42 +179,70 @@ func TestPullModelDetached_DeleteModelCancelsPull(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
-func TestPullModel_DoesNotReuseFinishedPull(t *testing.T) {
+func TestPullModel_ReusesFinishedPull(t *testing.T) {
 	worker, p := newGatedWorker(t, nil)
 	close(p.release)
-	volumeName := "pvc-no-reuse"
+	volumeName := "pvc-reuse"
 	modelDir := worker.cfg.Get().GetModelDir(volumeName)
+	pull := func(reference string, excludeModelWeights bool, excludeFilePatterns []string) int32 {
+		before := p.pulls.Load()
+		require.NoError(t, worker.PullModel(context.Background(), true, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns))
+		return p.pulls.Load() - before
+	}
 
-	require.NoError(t, worker.PullModel(context.Background(), true, volumeName, "", "test/model:latest", modelDir, false, false, nil))
-	require.NoError(t, worker.PullModel(context.Background(), true, volumeName, "", "test/model:latest", modelDir, false, false, nil))
-	require.Equal(t, int32(2), p.pulls.Load())
+	require.Equal(t, int32(1), pull("test/model:latest", false, nil))
+	require.Equal(t, int32(0), pull("test/model:latest", false, []string{}))
+	require.Equal(t, int32(1), pull("test/model:latest", true, nil), "other filters")
+	require.Equal(t, int32(1), pull("test/model:latest", true, []string{"*.md"}), "other filters")
+	require.Equal(t, int32(0), pull("test/model:latest", true, []string{"*.md"}))
+	require.Equal(t, int32(1), pull("test/model:v2", true, []string{"*.md"}), "other reference")
 }
 
 func TestIsPulled(t *testing.T) {
 	worker, _ := newGatedWorker(t, nil)
+	reference := "test/model:latest"
+	none := modelStatus.Filters{}
+	noWeights := modelStatus.Filters{ExcludeModelWeights: true}
+
 	volumeName := "csi-is-pulled"
 	modelDir := worker.cfg.Get().GetModelDir(volumeName)
 	statusPath := filepath.Join(worker.cfg.Get().GetVolumeDir(volumeName), "status.json")
-	reference := "test/model:latest"
+	set := func(state modelStatus.State, filters *modelStatus.Filters) {
+		_, err := worker.sm.Set(statusPath, modelStatus.Status{VolumeName: volumeName, Reference: reference, State: state, Filters: filters})
+		require.NoError(t, err)
+	}
+	isPulled := func(reference string, filters modelStatus.Filters) bool {
+		return worker.isPulled(statusPath, volumeName, "", reference, modelDir, filters)
+	}
 
-	require.False(t, worker.isPulled(statusPath, reference, modelDir), "no status")
+	require.False(t, isPulled(reference, none), "no status")
 
 	require.NoError(t, os.MkdirAll(modelDir, 0755))
 	for state, want := range map[modelStatus.State]bool{
 		modelStatus.StatePullSucceeded: true,
 		modelStatus.StateMounted:       true,
+		modelStatus.StateUmounted:      true,
 		modelStatus.StatePullRunning:   false,
 		modelStatus.StatePullFailed:    false,
 	} {
-		_, err := worker.sm.Set(statusPath, modelStatus.Status{VolumeName: volumeName, Reference: reference, State: state})
-		require.NoError(t, err)
-		require.Equal(t, want, worker.isPulled(statusPath, reference, modelDir), state)
+		set(state, &none)
+		require.Equal(t, want, isPulled(reference, none), state)
 	}
 
-	require.False(t, worker.isPulled(statusPath, "other/model:latest", modelDir), "reference mismatch")
+	set(modelStatus.StatePullSucceeded, &noWeights)
+	require.True(t, isPulled(reference, noWeights))
+	require.False(t, isPulled(reference, none), "partial model must not pass as a full one")
+	require.False(t, isPulled("other/model:latest", noWeights), "reference mismatch")
+
+	// Status files of older drivers.
+	set(modelStatus.StatePullSucceeded, nil)
+	require.True(t, isPulled(reference, none), "inline volumes never change their filters")
+	require.False(t, isPulled(reference, noWeights))
+	require.False(t, worker.isPulled(statusPath, "pvc-a", "", reference, modelDir, none))
+	require.False(t, worker.isPulled(statusPath, volumeName, "mount-1", reference, modelDir, none))
 
 	require.NoError(t, os.RemoveAll(modelDir))
-	require.False(t, worker.isPulled(statusPath, reference, modelDir), "model dir gone")
+	require.False(t, isPulled(reference, none), "model dir gone")
 }
 
 func patchMountHelpers(t *testing.T, isMounted bool, mounts *atomic.Int32) {
@@ -309,7 +340,7 @@ func TestNodePublishStaticInline_SkipsMountWhenAlreadyMounted(t *testing.T) {
 	// against a concurrent request having mounted the target meanwhile.
 	patchMountHelpers(t, true, mounts)
 
-	_, err := svc.nodePublishVolumeStaticInlineVolume(context.Background(), "csi-already-mounted", t.TempDir(), "test/model:latest", false, nil, true)
+	_, err := svc.nodePublishVolumeStaticInlineVolume(context.Background(), "csi-already-mounted", t.TempDir(), "test/model:latest", false, false, nil, true)
 	require.NoError(t, err)
 	require.Equal(t, int32(0), mounts.Load())
 }
@@ -332,6 +363,7 @@ func TestNodeUnpublishVolume_CancelsInflightAsyncPull(t *testing.T) {
 	defer cancel()
 	_, err := svc.NodePublishVolume(ctx, inlinePublishRequest(svc, volumeID, targetPath, "true"))
 	require.Equal(t, codes.Aborted, grpcStatus.Code(err))
+	require.Eventually(t, func() bool { return p.pulls.Load() == 1 }, 5*time.Second, time.Millisecond)
 
 	_, err = svc.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: volumeID, TargetPath: targetPath})
 	require.NoError(t, err)

@@ -11,6 +11,9 @@ import (
 	modctlConfig "github.com/modelpack/modctl/pkg/config"
 	"github.com/modelpack/model-csi-driver/pkg/logger"
 	"github.com/modelpack/model-csi-driver/pkg/utils"
+	modelspec "github.com/modelpack/model-spec/specs-go/v1"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 )
 
@@ -19,6 +22,8 @@ type ModelArtifact struct {
 
 	b         backend.Backend
 	plainHTTP bool
+	// Scheme and host if Reference points to a mirror, otherwise empty.
+	mirrorHost string
 
 	mutex    sync.Mutex
 	artifact *backend.InspectedModelArtifact
@@ -184,6 +189,33 @@ func (m *ModelArtifact) getLayers(ctx context.Context, excludeWeights bool, excl
 	}
 
 	return layers, len(m.artifact.Layers), nil
+}
+
+// selectedLayers returns the layers to fetch as descriptors. A file that is
+// listed twice is returned once.
+func (m *ModelArtifact) selectedLayers(ctx context.Context, excludeWeights bool, excludeFilePatterns []string) ([]ocispec.Descriptor, error) {
+	layers, _, err := m.getLayers(ctx, excludeWeights, excludeFilePatterns)
+	if err != nil {
+		return nil, errors.Wrapf(err, "get layers for model: %s", m.Reference)
+	}
+
+	seen := map[[2]string]bool{}
+	descs := make([]ocispec.Descriptor, 0, len(layers))
+	for _, layer := range layers {
+		key := [2]string{layer.Digest, layer.Filepath}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		descs = append(descs, ocispec.Descriptor{
+			MediaType:   layer.MediaType,
+			Digest:      digest.Digest(layer.Digest),
+			Size:        layer.Size,
+			Annotations: map[string]string{modelspec.AnnotationFilepath: layer.Filepath},
+		})
+	}
+
+	return descs, nil
 }
 
 func (m *ModelArtifact) GetSize(ctx context.Context, excludeWeights bool, excludeFilePatterns []string) (int64, error) {

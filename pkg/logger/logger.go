@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
 
@@ -36,6 +37,18 @@ func WithContext(ctx context.Context) *logrus.Entry {
 	}
 
 	return entry
+}
+
+// SetLevel sets the level of the driver's logger and of the logrus standard
+// logger, which modctl logs to.
+func SetLevel(level string) error {
+	lvl, err := logrus.ParseLevel(level)
+	if err != nil {
+		return errors.Wrap(err, "parse log level")
+	}
+	logger.SetLevel(lvl)
+	logrus.SetLevel(lvl)
+	return nil
 }
 
 func Logger() *logrus.Logger {

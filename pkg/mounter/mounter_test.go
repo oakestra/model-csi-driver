@@ -66,6 +66,14 @@ func TestMountBuilder_RBind_Build(t *testing.T) {
 	require.NotEmpty(t, cmd.String())
 }
 
+func TestMountBuilder_RemountReadOnly_Build(t *testing.T) {
+	target := t.TempDir()
+
+	cmd, err := NewBuilder().RemountReadOnly().MountPoint(target).Build()
+	require.NoError(t, err)
+	require.Equal(t, MountCmd{command: "mount", args: []string{"-o", "remount,bind,ro", target}}, cmd)
+}
+
 func TestMountBuilder_Tmpfs_Build(t *testing.T) {
 	tmpDir := t.TempDir()
 	target := filepath.Join(tmpDir, "tmpfs-target")
@@ -98,4 +106,11 @@ func TestMountBuilder_Size_Capped(t *testing.T) {
 	require.NoError(t, err)
 	// Size should be capped at 2*1024*1024*1024 = 2147483648
 	require.Contains(t, cmd.String(), "2147483648")
+}
+
+func TestMountBuilder_RemountFSReadOnly_Build(t *testing.T) {
+	target := t.TempDir()
+	cmd, err := NewBuilder().RemountFSReadOnly().MountPoint(target).Build()
+	require.NoError(t, err)
+	require.Equal(t, []string{"-o", "remount,ro", target}, cmd.args)
 }

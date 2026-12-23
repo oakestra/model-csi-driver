@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/pkg/errors"
 )
@@ -17,28 +16,6 @@ const (
 	dockerHost          = "https://index.docker.io/v1/"
 	convertedDockerHost = "registry-1.docker.io"
 )
-
-type cache struct {
-	mutex sync.Mutex
-	data  map[string]*PassKeyChain
-}
-
-func (c *cache) Get(host string) *PassKeyChain {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.data[host]
-}
-
-func (c *cache) Set(host string, auth *PassKeyChain) *PassKeyChain {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	c.data[host] = auth
-	return auth
-}
-
-var keyChainCache = cache{
-	data: make(map[string]*PassKeyChain),
-}
 
 type AuthConfig struct {
 	Auth          string `json:"auth,omitempty"`
@@ -109,6 +86,8 @@ func loadFromReader(configData io.Reader) (*ConfigFile, error) {
 }
 
 // FromDockerConfig finds auth for a given host in docker's config.json settings.
+// The file is read on every call: it is usually a mounted secret or config map
+// that changes while the driver runs.
 func FromDockerConfig(host string) (*PassKeyChain, error) {
 	if len(host) == 0 {
 		return nil, fmt.Errorf("invalid host")
@@ -119,10 +98,6 @@ func FromDockerConfig(host string) (*PassKeyChain, error) {
 	// But we need use the key `https://index.docker.io/v1/` to find auth from docker config.
 	if host == convertedDockerHost {
 		host = dockerHost
-	}
-
-	if keyChain := keyChainCache.Get(host); keyChain != nil {
-		return keyChain, nil
 	}
 
 	dockerConfigPath := "/root/.docker/config.json"
@@ -144,15 +119,12 @@ func FromDockerConfig(host string) (*PassKeyChain, error) {
 
 	authConfig := config.GetAuthConfig(host)
 	if authConfig == nil {
-		return keyChainCache.Set(host, &PassKeyChain{}), nil
+		return &PassKeyChain{}, nil
 	}
 
-	keyChain := &PassKeyChain{
+	return &PassKeyChain{
 		Username:     authConfig.Username,
 		Password:     authConfig.Password,
 		ServerScheme: authConfig.ServerScheme,
-	}
-	keyChainCache.Set(host, keyChain)
-
-	return keyChain, nil
+	}, nil
 }

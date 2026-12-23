@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testDigest = "sha256:0123456789012345678901234567890123456789012345678901234567890123"
+
 func rewriteAll(t *testing.T, ref string, mirrors map[string][]string, hostsDir string) []string {
 	t.Helper()
 	named, endpoints, err := Endpoints(ref, mirrors, hostsDir)
@@ -148,28 +150,68 @@ func TestEndpoints_HostsDirCapabilities(t *testing.T) {
 `)
 
 	require.Empty(t, rewriteAll(t, "ghcr.io/org/m:v1", nil, dir))
+	// The tag is resolved for pinned references as well.
+	require.Empty(t, rewriteAll(t, "ghcr.io/org/m:v1@"+testDigest, nil, dir))
 
-	digestRef := "ghcr.io/org/m@sha256:0123456789012345678901234567890123456789012345678901234567890123"
+	writeHosts(t, dir, "ghcr.io", `
+[host."https://empty.example.com"]
+  capabilities = []
+[host."https://upper.example.com"]
+  capabilities = ["Pull", "Resolve"]
+`)
 	require.Equal(t, []string{
-		"pull-only.example.com/org/m@sha256:0123456789012345678901234567890123456789012345678901234567890123",
-	}, rewriteAll(t, digestRef, nil, dir))
+		"empty.example.com/org/m:v1",
+		"upper.example.com/org/m:v1",
+	}, rewriteAll(t, "ghcr.io/org/m:v1", nil, dir))
+}
+
+func TestEndpoints_KeepsTagAndDigest(t *testing.T) {
+	mirrors := map[string][]string{"ghcr.io": {"https://m.example.com/proxy"}}
+	tests := map[string]string{
+		"ghcr.io/org/m":                  "m.example.com/proxy/org/m:latest",
+		"ghcr.io/org/m:v1@" + testDigest: "m.example.com/proxy/org/m:v1@" + testDigest,
+		"ghcr.io/org/m@" + testDigest:    "m.example.com/proxy/org/m@" + testDigest,
+	}
+	for ref, expected := range tests {
+		require.Equal(t, []string{expected}, rewriteAll(t, ref, mirrors, ""), ref)
+	}
+}
+
+func TestEndpoints_HostsDirPort(t *testing.T) {
+	dir := t.TempDir()
+	ref := "registry.example.com:5000/org/m:v1"
+	writeHosts(t, dir, defaultHostsDir, `[host."https://default.example.com"]`)
+	require.Equal(t, []string{"default.example.com/org/m:v1"}, rewriteAll(t, ref, nil, dir))
+	writeHosts(t, dir, "registry.example.com:5000", `[host."https://literal.example.com"]`)
+	require.Equal(t, []string{"literal.example.com/org/m:v1"}, rewriteAll(t, ref, nil, dir))
+	writeHosts(t, dir, "registry.example.com_5000_", `[host."https://port.example.com"]`)
+	require.Equal(t, []string{"port.example.com/org/m:v1"}, rewriteAll(t, ref, nil, dir))
+}
+
+func TestEndpoints_HostsDirWithoutHostsFileHidesDefault(t *testing.T) {
+	dir := t.TempDir()
+	writeHosts(t, dir, defaultHostsDir, `[host."https://default.example.com"]`)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "ghcr.io"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ghcr.io", "ca.crt"), nil, 0644))
+	require.Empty(t, rewriteAll(t, "ghcr.io/org/m:v1", nil, dir))
+}
+
+func TestEndpoints_HostsDirSkipsUnsupportedHosts(t *testing.T) {
+	dir := t.TempDir()
+	writeHosts(t, dir, "ghcr.io", `
+[host."https://no-v2-root.example.com/some/path"]
+[host."https://override.example.com/proxy"]
+  override_path = true
+[host."https://good.example.com"]
+`)
+	require.Equal(t, []string{"good.example.com/org/m:v1"}, rewriteAll(t, "ghcr.io/org/m:v1", nil, dir))
 }
 
 func TestEndpoints_HostsDirErrors(t *testing.T) {
-	tests := map[string]string{
-		"invalid toml":         `[host."https://x`,
-		"path without v2 root": `[host."https://x.example.com/some/path"]`,
-		"override without v2": `[host."https://x.example.com/proxy"]
-  override_path = true`,
-	}
-	for name, content := range tests {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			writeHosts(t, dir, "ghcr.io", content)
-			_, _, err := Endpoints("ghcr.io/org/m:v1", nil, dir)
-			require.Error(t, err)
-		})
-	}
+	dir := t.TempDir()
+	writeHosts(t, dir, "ghcr.io", `[host."https://x`)
+	_, _, err := Endpoints("ghcr.io/org/m:v1", nil, dir)
+	require.Error(t, err)
 }
 
 func TestEndpoints_HostsDirUnreadable(t *testing.T) {
@@ -189,6 +231,10 @@ func TestHostsEndpoint(t *testing.T) {
 	}{
 		{"https://m.example.com", false, Endpoint{Host: "m.example.com"}},
 		{"m.example.com", false, Endpoint{Host: "m.example.com"}},
+		{"https://m.example.com/", false, Endpoint{Host: "m.example.com"}},
+		{"https://m.example.com/v2", false, Endpoint{Host: "m.example.com"}},
+		{"https://m.example.com/v2/", false, Endpoint{Host: "m.example.com"}},
+		{"https://m.example.com/v2/proj", false, Endpoint{Host: "m.example.com", Prefix: "proj/v2"}},
 		{"https://m.example.com/v2", true, Endpoint{Host: "m.example.com"}},
 		{"https://m.example.com/v2/a/b/", true, Endpoint{Host: "m.example.com", Prefix: "a/b"}},
 	}

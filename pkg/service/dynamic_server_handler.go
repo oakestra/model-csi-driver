@@ -22,12 +22,33 @@ import (
 type DynamicServerHandler struct {
 	cfg *config.Config
 	svc *Service
+	// volumeName is the only volume this server may access, empty means any.
+	volumeName string
 }
 
 var identifierRegexp = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
 
 func checkIdentifier(identifier string) bool {
 	return identifierRegexp.MatchString(identifier)
+}
+
+// checkVolumeAccess keeps a pod from reaching the volumes of other pods
+// through its own csi.sock.
+func (h *DynamicServerHandler) checkVolumeAccess(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		volumeName := c.Param("volume_name")
+		if h.volumeName != "" && volumeName != h.volumeName {
+			return volumeNotFound(c, volumeName)
+		}
+		return next(c)
+	}
+}
+
+func volumeNotFound(c echo.Context, volumeName string) error {
+	return c.JSON(http.StatusNotFound, ErrorResponse{
+		Code:    ERR_CODE_NOT_FOUND,
+		Message: fmt.Sprintf("volume_name %s is not found", volumeName),
+	})
 }
 
 func handleError(c echo.Context, err error) error {
@@ -39,6 +60,11 @@ func handleError(c echo.Context, err error) error {
 	} else if ok && e.Code() == codes.ResourceExhausted {
 		return c.JSON(http.StatusNotAcceptable, ErrorResponse{
 			Code:    ERR_CODE_INSUFFICIENT_DISK_QUOTA,
+			Message: e.Message(),
+		})
+	} else if ok && e.Code() == codes.AlreadyExists {
+		return c.JSON(http.StatusConflict, ErrorResponse{
+			Code:    ERR_CODE_CONFLICT,
 			Message: e.Message(),
 		})
 	}
@@ -189,6 +215,9 @@ func (h *DynamicServerHandler) ListVolumes(c echo.Context) error {
 
 	statuses, err := h.svc.ListDynamicVolumes(c.Request().Context(), volumeName)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return volumeNotFound(c, volumeName)
+		}
 		return handleError(c, err)
 	}
 

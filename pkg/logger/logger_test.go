@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,4 +47,19 @@ func TestWithContext_NoRequestFields(t *testing.T) {
 func TestLogger_NotNil(t *testing.T) {
 	l := Logger()
 	require.NotNil(t, l)
+}
+
+func TestSetLevel(t *testing.T) {
+	driverLevel, stdLevel := Logger().GetLevel(), logrus.GetLevel()
+	defer func() {
+		Logger().SetLevel(driverLevel)
+		logrus.SetLevel(stdLevel)
+	}()
+
+	require.NoError(t, SetLevel("debug"))
+	require.Equal(t, logrus.DebugLevel, Logger().GetLevel())
+	require.Equal(t, logrus.DebugLevel, logrus.GetLevel())
+
+	require.Error(t, SetLevel("verbose"))
+	require.Equal(t, logrus.DebugLevel, Logger().GetLevel())
 }

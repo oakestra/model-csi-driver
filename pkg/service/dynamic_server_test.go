@@ -3,9 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelpack/model-csi-driver/pkg/config"
 	modelStatus "github.com/modelpack/model-csi-driver/pkg/status"
@@ -35,7 +40,7 @@ func TestDynamicServerManager_CreateServer(t *testing.T) {
 	mgr, tmpDir := newTestDynamicServerManager(t)
 	sockPath := filepath.Join(tmpDir, "test.sock")
 
-	server, err := mgr.CreateServer(context.Background(), sockPath)
+	server, err := mgr.CreateServer(context.Background(), sockPath, "")
 	require.NoError(t, err)
 	require.NotNil(t, server)
 
@@ -47,7 +52,7 @@ func TestDynamicServerManager_CloseServer_AfterCreate(t *testing.T) {
 	mgr, tmpDir := newTestDynamicServerManager(t)
 	sockPath := filepath.Join(tmpDir, "close-test.sock")
 
-	_, err := mgr.CreateServer(context.Background(), sockPath)
+	_, err := mgr.CreateServer(context.Background(), sockPath, "")
 	require.NoError(t, err)
 
 	err = mgr.CloseServer(context.Background(), sockPath)
@@ -63,10 +68,10 @@ func TestDynamicServerManager_CreateServer_ExistingReplaced(t *testing.T) {
 	sockPath := filepath.Join(tmpDir, "replace-test.sock")
 
 	// Create server twice - should replace the existing one
-	_, err := mgr.CreateServer(context.Background(), sockPath)
+	_, err := mgr.CreateServer(context.Background(), sockPath, "")
 	require.NoError(t, err)
 
-	_, err = mgr.CreateServer(context.Background(), sockPath)
+	_, err = mgr.CreateServer(context.Background(), sockPath, "")
 	require.NoError(t, err)
 
 	_ = mgr.CloseServer(context.Background(), sockPath)
@@ -114,12 +119,97 @@ func TestDynamicServerManager_RecoverServers_WithDynamicVolume(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// RecoverServers - may create a dynamic server
-	err = mgr.RecoverServers(context.Background())
-	// May succeed or fail depending on socket creation; just ensure no panic
-	_ = err
+	// None of these may keep the volume above from being recovered.
+	require.NoError(t, os.WriteFile(filepath.Join(volumesDir, "a-stray-file"), nil, 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(volumesDir, "z-stray-file"), nil, 0644))
+	symlinkTarget := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(volumesDir, "csi-a-symlink"), 0750))
+	require.NoError(t, os.Symlink(symlinkTarget, filepath.Join(volumesDir, "csi-a-symlink", "csi")))
+	require.NoError(t, os.MkdirAll(filepath.Join(volumesDir, "pvc-static"), 0750))
 
-	// Cleanup any created servers
+	require.NoError(t, mgr.RecoverServers(context.Background()))
+	require.Len(t, mgr.servers, 1)
 	sockPath := mgr.cfg.Get().GetCSISockPathForDynamic(volumeName)
-	_ = mgr.CloseServer(context.Background(), sockPath)
+	defer func() { _ = mgr.CloseServer(context.Background(), sockPath) }()
+
+	entries, err := os.ReadDir(symlinkTarget)
+	require.NoError(t, err)
+	require.Empty(t, entries, "must not create a socket behind a symlink")
+
+	code, _ := requestSock(t, sockPath, http.MethodGet, "/api/v1/volumes/"+volumeName+"/mounts", "")
+	require.Equal(t, http.StatusOK, code)
+	// A recovered server is bound to its volume like a new one.
+	code, _ = requestSock(t, sockPath, http.MethodGet, "/api/v1/volumes/other/mounts", "")
+	require.Equal(t, http.StatusNotFound, code)
+}
+
+// requestSock sends a request to the server listening on sockPath.
+func requestSock(t *testing.T, sockPath, method, path, body string) (int, string) {
+	t.Helper()
+	// Relative to the socket's dir, the full path exceeds the length limit
+	// for unix sockets on macOS.
+	t.Chdir(filepath.Dir(sockPath))
+	client := http.Client{Transport: &http.Transport{
+		DisableKeepAlives:     true,
+		ExpectContinueTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Base(sockPath))
+		},
+	}}
+	req, err := http.NewRequest(method, "http://unix"+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if body != "" {
+		// Lets the server refuse a large body before it is sent. Otherwise
+		// the write may fail before the response is read.
+		req.Header.Set("Expect", "100-continue")
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(data)
+}
+
+func TestDynamicServer_OnlyServesItsVolume(t *testing.T) {
+	svc, tmpDir := newNodeService(t)
+	mgr := svc.DynamicServerManager
+	for _, volumeName := range []string{"csi-own", "csi-other"} {
+		require.NoError(t, os.MkdirAll(svc.cfg.Get().GetMountIDDirForDynamic(volumeName, "m1"), 0755))
+	}
+	sockPath := filepath.Join(tmpDir, "own.sock")
+	_, err := mgr.CreateServer(context.Background(), sockPath, "csi-own")
+	require.NoError(t, err)
+	defer func() { _ = mgr.CloseServer(context.Background(), sockPath) }()
+
+	other := "/api/v1/volumes/csi-other/mounts"
+	for _, tt := range []struct{ method, path, body string }{
+		{http.MethodPost, other, `{"mount_id":"m2","reference":"test/model:v1"}`},
+		{http.MethodGet, other, ""},
+		{http.MethodGet, other + "/m1", ""},
+		{http.MethodDelete, other + "/m1", ""},
+	} {
+		code, body := requestSock(t, sockPath, tt.method, tt.path, tt.body)
+		require.Equal(t, http.StatusNotFound, code, "%s %s", tt.method, tt.path)
+		require.Contains(t, body, ERR_CODE_NOT_FOUND)
+	}
+	require.DirExists(t, svc.cfg.Get().GetMountIDDirForDynamic("csi-other", "m1"))
+
+	code, _ := requestSock(t, sockPath, http.MethodGet, "/api/v1/volumes/csi-own/mounts", "")
+	require.Equal(t, http.StatusOK, code)
+	code, _ = requestSock(t, sockPath, http.MethodDelete, "/api/v1/volumes/csi-own/mounts/m1", "")
+	require.Equal(t, http.StatusNoContent, code)
+}
+
+func TestDynamicServer_LimitsRequestBody(t *testing.T) {
+	mgr, tmpDir := newTestDynamicServerManager(t)
+	sockPath := filepath.Join(tmpDir, "limit.sock")
+	_, err := mgr.CreateServer(context.Background(), sockPath, "csi-own")
+	require.NoError(t, err)
+	defer func() { _ = mgr.CloseServer(context.Background(), sockPath) }()
+
+	body := `{"mount_id":"m1","reference":"` + strings.Repeat("a", 2<<20) + `"}`
+	code, _ := requestSock(t, sockPath, http.MethodPost, "/api/v1/volumes/csi-own/mounts", body)
+	require.Equal(t, http.StatusRequestEntityTooLarge, code)
 }

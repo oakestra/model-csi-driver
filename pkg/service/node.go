@@ -62,6 +62,9 @@ func (s *Service) nodePublishVolume(
 	if volumeID == "" {
 		return nil, true, status.Error(codes.InvalidArgument, "missing required parameter: volumeId")
 	}
+	if err := checkVolumeHandle("volumeId", volumeID); err != nil {
+		return nil, true, err
+	}
 
 	isStaticVolume := isStaticVolume(volumeID)
 
@@ -74,9 +77,11 @@ func (s *Service) nodePublishVolume(
 	parentSpan.SetAttributes(attribute.String("target_path", targetPath))
 	parentSpan.SetAttributes(attribute.Bool("static_volume", isStaticVolume))
 
+	// Unavailable instead of Internal: a detached pull may be running, and
+	// kubelet only calls unpublish for a deleted pod if the error isn't final.
 	isMounted, err := mounter.IsMounted(ctx, targetPath)
 	if err != nil {
-		return nil, isStaticVolume, status.Error(codes.Internal, errors.Wrap(err, "check if target path is mounted").Error())
+		return nil, isStaticVolume, status.Error(codes.Unavailable, errors.Wrap(err, "check if target path is mounted").Error())
 	}
 
 	if isMounted {
@@ -85,7 +90,7 @@ func (s *Service) nodePublishVolume(
 	}
 
 	if err := mounter.EnsureMountPoint(ctx, targetPath); err != nil {
-		return nil, isStaticVolume, status.Error(codes.Internal, errors.Wrap(err, "ensure mount point").Error())
+		return nil, isStaticVolume, status.Error(codes.Unavailable, errors.Wrap(err, "ensure mount point").Error())
 	}
 
 	if isStaticVolume {
@@ -102,6 +107,14 @@ func (s *Service) nodePublishVolume(
 			excludeModelWeights, err = strconv.ParseBool(excludeModelWeightsParam)
 			if err != nil {
 				return nil, isStaticVolume, status.Errorf(codes.InvalidArgument, "invalid parameter:%s: %v", s.cfg.Get().ParameterKeyExcludeModelWeights(), err)
+			}
+		}
+		checkDiskQuota := false
+		if checkDiskQuotaParam := strings.TrimSpace(volumeAttributes[s.cfg.Get().ParameterKeyCheckDiskQuota()]); checkDiskQuotaParam != "" {
+			var err error
+			checkDiskQuota, err = strconv.ParseBool(checkDiskQuotaParam)
+			if err != nil {
+				return nil, isStaticVolume, status.Errorf(codes.InvalidArgument, "invalid parameter:%s: %v", s.cfg.Get().ParameterKeyCheckDiskQuota(), err)
 			}
 		}
 		excludeFilePatterns := []string{}
@@ -121,7 +134,7 @@ func (s *Service) nodePublishVolume(
 		}
 
 		logger.WithContext(ctx).Infof("publishing static inline volume: %s (async mount: %v)", staticInlineModelReference, asyncMount)
-		resp, err := s.nodePublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, staticInlineModelReference, excludeModelWeights, excludeFilePatterns, asyncMount)
+		resp, err := s.nodePublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, staticInlineModelReference, checkDiskQuota, excludeModelWeights, excludeFilePatterns, asyncMount)
 		return resp, isStaticVolume, err
 	}
 
@@ -173,6 +186,9 @@ func (s *Service) nodeUnpublishVolume(
 	if volumeID == "" {
 		return nil, true, status.Error(codes.InvalidArgument, "missing required parameter: volumeId")
 	}
+	if err := checkVolumeHandle("volumeId", volumeID); err != nil {
+		return nil, true, err
+	}
 
 	isStaticVolume := isStaticVolume(volumeID)
 
@@ -199,13 +215,18 @@ func (s *Service) nodeUnpublishVolume(
 		return resp, isStaticVolume, err
 	}
 
+	// Deferred, because a running pull can still fail until unpublish canceled it.
+	defer s.worker.clearLastFailure(volumeID)
+
 	statusPath := filepath.Join(s.cfg.Get().GetVolumeDir(volumeID), "status.json")
 	volumeStatus, err := s.sm.Get(statusPath)
 	// Dynamic root mounts never set a reference at the volume root, so this
 	// also catches inline volumes whose pull is still running (Inline is only
 	// set after the bind mount) and lets unpublish cancel that pull.
-	if err == nil && volumeStatus != nil && (volumeStatus.Inline || volumeStatus.Reference != "") {
-		logger.WithContext(ctx).Infof("unpublishing static inline volume: %s", volumeStatus.Reference)
+	isInline := err == nil && volumeStatus != nil && (volumeStatus.Inline || volumeStatus.Reference != "")
+	// A pull that just started has not written its status yet.
+	if isInline || s.worker.isPullingInline(volumeID) {
+		logger.WithContext(ctx).Infof("unpublishing static inline volume: %s", volumeID)
 		resp, err := s.nodeUnPublishVolumeStaticInlineVolume(ctx, volumeID, targetPath, isMounted)
 		return resp, isStaticVolume, err
 	}

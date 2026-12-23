@@ -84,6 +84,24 @@ func TestCacheManagerScanUpdatesMetrics(t *testing.T) {
 	require.True(t, foundDynamic, "dynamic mount item metric not found")
 }
 
+// Copying a mount dir inside the pod must not lead to duplicate labels.
+func TestCacheManagerScanUsesDirNameAsMountID(t *testing.T) {
+	svc, _ := newNodeService(t)
+	for _, mountID := range []string{"mount-1", "mount-1-copy"} {
+		statusPath := filepath.Join(svc.cfg.Get().GetMountIDDirForDynamic("csi-dyn", mountID), "status.json")
+		_, err := svc.sm.Set(statusPath, status.Status{Reference: "ref-dyn", MountID: "mount-1"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, (&CacheManager{cfg: svc.cfg, sm: svc.sm}).Scan())
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(metrics.MountItems)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	mf := findMetricFamily(t, mfs, metrics.Prefix+"mount_item")
+	require.Len(t, mf.Metric, 2)
+}
+
 func findMetricFamily(t *testing.T, mfs []*dto.MetricFamily, name string) *dto.MetricFamily {
 	t.Helper()
 	for _, mf := range mfs {

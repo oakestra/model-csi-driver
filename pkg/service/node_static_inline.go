@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -14,24 +15,33 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volumeName, targetPath, reference string, excludeModelWeights bool, excludeFilePatterns []string, asyncMount bool) (*csi.NodePublishVolumeResponse, error) {
+func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volumeName, targetPath, reference string, checkDiskQuota, excludeModelWeights bool, excludeFilePatterns []string, asyncMount bool) (*csi.NodePublishVolumeResponse, error) {
 	modelDir := s.cfg.Get().GetModelDir(volumeName)
 
 	startedAt := time.Now()
 	var err error
 	if asyncMount {
-		err = s.worker.PullModelDetached(ctx, volumeName, reference, modelDir, excludeModelWeights, excludeFilePatterns)
+		err = s.worker.PullModelDetached(ctx, volumeName, reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns)
 	} else {
-		err = s.worker.PullModel(ctx, true, volumeName, "", reference, modelDir, false, excludeModelWeights, excludeFilePatterns)
+		err = s.worker.PullModel(ctx, true, volumeName, "", reference, modelDir, checkDiskQuota, excludeModelWeights, excludeFilePatterns)
 	}
 	if errors.Is(err, ErrPullInProgress) {
 		// kubelet doesn't treat Aborted as final: it keeps retrying, and still
 		// calls unpublish if the pod is deleted, which cancels the pull.
 		return nil, status.Error(codes.Aborted, err.Error())
 	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return nil, status.Error(codes.ResourceExhausted, errors.Wrap(err, "pull model").Error())
+	}
+	if errors.Is(err, errCleanupFailed) {
+		return nil, status.Error(codes.Unavailable, errors.Wrap(err, "pull model").Error())
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrap(err, "pull model").Error())
 	}
+	// From here on the model is on disk. After a final error like Internal,
+	// kubelet forgets the volume and never calls unpublish, which would leave
+	// the model behind when the pod is deleted. Unavailable is not final.
 	duration := time.Since(startedAt)
 	logger.WithContext(ctx).Infof("pulled model: %s %s", reference, duration)
 
@@ -45,7 +55,7 @@ func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volum
 
 	isMounted, err := mounter.IsMounted(ctx, targetPath)
 	if err != nil {
-		return nil, status.Error(codes.Internal, errors.Wrap(err, "check if target path is mounted").Error())
+		return nil, status.Error(codes.Unavailable, errors.Wrap(err, "check if target path is mounted").Error())
 	}
 	if isMounted {
 		logger.WithContext(ctx).Info("target path was mounted by a concurrent request")
@@ -59,20 +69,20 @@ func (s *Service) nodePublishVolumeStaticInlineVolume(ctx context.Context, volum
 			From(modelDir).
 			MountPoint(targetPath),
 	); err != nil {
-		return nil, status.Error(codes.Internal, errors.Wrapf(err, "bind mount %s to target %s", modelDir, targetPath).Error())
+		return nil, status.Error(codes.Unavailable, errors.Wrapf(err, "bind mount %s to target %s", modelDir, targetPath).Error())
 	}
 
 	statusPath := filepath.Join(s.cfg.Get().GetVolumeDir(volumeName), "status.json")
 	volumeStatus, err := s.sm.Get(statusPath)
 	if err != nil {
-		return nil, status.Error(codes.Internal, errors.Wrap(err, "get volume status").Error())
+		return nil, status.Error(codes.Unavailable, errors.Wrap(err, "get volume status").Error())
 	}
 
 	// The field distinguishes inline and PVC based volume.
 	volumeStatus.Inline = true
 	volumeStatus.State = modelStatus.StateMounted
 	if _, err := s.sm.Set(statusPath, *volumeStatus); err != nil {
-		return nil, status.Error(codes.Internal, errors.Wrap(err, "set volume status").Error())
+		return nil, status.Error(codes.Unavailable, errors.Wrap(err, "set volume status").Error())
 	}
 
 	return &csi.NodePublishVolumeResponse{}, nil

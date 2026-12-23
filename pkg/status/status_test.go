@@ -237,7 +237,7 @@ func TestHook_GetProgress_Sorted(t *testing.T) {
 		// Manually insert to control StartedAt.
 		h.mutex.Lock()
 		at := now.Add(d.delay)
-		h.progress[d.dgst] = &ProgressItem{
+		h.progress[layerKey{digest: d.dgst}] = &ProgressItem{
 			Digest:    d.dgst,
 			StartedAt: at,
 		}
@@ -315,17 +315,109 @@ func TestStatusManager_SetFailsWhenStatusCannotBeReplaced(t *testing.T) {
 	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
 	require.Error(t, err)
 
-	_, statErr := os.Stat(statusPath + ".tmp")
-	require.True(t, os.IsNotExist(statErr))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "temporary file must be removed")
 }
 
-func TestStatusManager_SetFailsWhenTempFileCannotBeWritten(t *testing.T) {
+func TestStatusManager_SetFailsWhenDirCannotBeCreated(t *testing.T) {
 	sm, err := NewStatusManager()
 	require.NoError(t, err)
 
-	statusPath := filepath.Join(t.TempDir(), "status.json")
-	require.NoError(t, os.Mkdir(statusPath+".tmp", 0755))
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0644))
 
-	_, err = sm.Set(statusPath, Status{VolumeName: "pvc-blocked"})
+	_, err = sm.Set(filepath.Join(file, "status.json"), Status{VolumeName: "pvc-blocked"})
+	require.Error(t, err)
+}
+
+// Pods could write to dynamic volumes mounted by older driver versions.
+func TestStatusManager_SetDoesNotFollowSymlinks(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+
+	t.Run("temporary file", func(t *testing.T) {
+		victim := filepath.Join(t.TempDir(), "victim")
+		require.NoError(t, os.WriteFile(victim, []byte("untouched"), 0600))
+		statusPath := filepath.Join(t.TempDir(), "status.json")
+		require.NoError(t, os.Symlink(victim, statusPath+".tmp"))
+
+		_, err := sm.Set(statusPath, Status{VolumeName: "csi-a"})
+		require.NoError(t, err)
+		data, err := os.ReadFile(victim)
+		require.NoError(t, err)
+		require.Equal(t, "untouched", string(data))
+
+		info, err := os.Stat(statusPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0644), info.Mode().Perm())
+	})
+
+	t.Run("mount dir", func(t *testing.T) {
+		outside := t.TempDir()
+		modelsDir := filepath.Join(t.TempDir(), "models")
+		require.NoError(t, os.Mkdir(modelsDir, 0755))
+		require.NoError(t, os.Symlink(outside, filepath.Join(modelsDir, "m1")))
+
+		_, err := sm.Set(filepath.Join(modelsDir, "m1", "status.json"), Status{})
+		require.ErrorIs(t, err, ErrUnsafePath)
+		requireEmptyDir(t, outside)
+	})
+
+	t.Run("models dir", func(t *testing.T) {
+		outside := t.TempDir()
+		modelsDir := filepath.Join(t.TempDir(), "models")
+		require.NoError(t, os.Symlink(outside, modelsDir))
+
+		_, err := sm.Set(filepath.Join(modelsDir, "m1", "status.json"), Status{})
+		require.ErrorIs(t, err, ErrUnsafePath)
+		requireEmptyDir(t, outside)
+	})
+}
+
+func requireEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestStatusManager_ProgressSurvivesRestart(t *testing.T) {
+	statusPath := filepath.Join(t.TempDir(), "status.json")
+	want := Progress{Total: 2, Finished: 2, TotalBytes: 10, DownloadedBytes: 10}
+
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+	_, err = sm.Set(statusPath, Status{State: StatePullSucceeded, Progress: want})
+	require.NoError(t, err)
+
+	restarted, err := NewStatusManager()
+	require.NoError(t, err)
+	got, err := restarted.Get(statusPath)
+	require.NoError(t, err)
+	require.Equal(t, want, got.Progress)
+
+	// A new pull wins over what the file says.
+	restarted.HookManager.Set(statusPath, NewHook(context.Background(), ""))
+	got, err = restarted.Get(statusPath)
+	require.NoError(t, err)
+	require.Equal(t, "-", got.Progress.Summary())
+}
+
+func TestFilters_Equal(t *testing.T) {
+	require.True(t, Filters{}.Equal(Filters{ExcludeFilePatterns: []string{}}))
+	require.False(t, Filters{}.Equal(Filters{ExcludeModelWeights: true}))
+	require.False(t, Filters{ExcludeFilePatterns: []string{"a", "!b"}}.Equal(Filters{ExcludeFilePatterns: []string{"!b", "a"}}))
+}
+
+func TestStatusManager_SetFailsWithoutDir(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0644))
+
+	_, err = sm.Set(filepath.Join(file, "volume", "status.json"), Status{})
+	require.Error(t, err)
+	_, err = sm.Set(filepath.Join(file, "models", "m1", "status.json"), Status{})
 	require.Error(t, err)
 }

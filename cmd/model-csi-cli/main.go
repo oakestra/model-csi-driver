@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelpack/model-csi-driver/pkg/client"
 	"github.com/modelpack/model-csi-driver/pkg/logger"
+	"github.com/modelpack/model-csi-driver/pkg/service"
 	"github.com/modelpack/model-csi-driver/pkg/status"
 )
 
@@ -59,6 +60,11 @@ func main() {
 		Name:    "model-csi-cli",
 		Usage:   "A Kubernetes CSI driver CLI for model image",
 		Version: version,
+		// File patterns may contain commas, e.g. "*.{bin,pt}".
+		DisableSliceFlagSeparator: true,
+		Before: func(c *cli.Context) error {
+			return logger.SetLevel(c.String("log-level"))
+		},
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "log-level", Value: "info", Usage: "Set the logging level [trace, debug, info, warn, error, fatal, panic]"},
 			&cli.StringFlag{Name: "workdir", Value: "/home/admin/model-csi", Usage: "The work directory for model csi"},
@@ -72,6 +78,8 @@ func main() {
 					&cli.StringFlag{Name: "reference", Required: true, Usage: "The model reference to mount"},
 					&cli.StringFlag{Name: "mount-id", Required: true, Usage: "The mount id"},
 					&cli.BoolFlag{Name: "check-disk-quota", Required: false, Usage: "The disk quota check", Value: false},
+					&cli.BoolFlag{Name: "exclude-model-weights", Required: false, Usage: "Skip the model weight files", Value: false},
+					&cli.StringSliceFlag{Name: "exclude-file-pattern", Required: false, Usage: "Skip files matching this pattern, can be repeated"},
 				},
 				Action: func(c *cli.Context) error {
 					info, err := getVolumeInfo(c)
@@ -85,7 +93,13 @@ func main() {
 						return errors.Wrap(err, "create client")
 					}
 
-					_, err = client.CreateMount(c.Context, info.Status.VolumeName, mountID, c.String("reference"), c.Bool("check-disk-quota"))
+					_, err = client.CreateMountWithRequest(c.Context, info.Status.VolumeName, service.MountRequest{
+						MountID:             mountID,
+						Reference:           c.String("reference"),
+						CheckDiskQuota:      c.Bool("check-disk-quota"),
+						ExcludeModelWeights: c.Bool("exclude-model-weights"),
+						ExcludeFilePatterns: c.StringSlice("exclude-file-pattern"),
+					})
 					if err != nil {
 						return errors.Wrap(err, "create mount")
 					}

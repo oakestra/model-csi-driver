@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/modelpack/model-csi-driver/pkg/service"
 	"github.com/modelpack/model-csi-driver/pkg/status"
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +36,30 @@ func setupTestHTTPServer(t *testing.T, mux *http.ServeMux) string {
 	}()
 	t.Cleanup(func() { _ = srv.Close() })
 	return sockPath
+}
+
+func TestHTTPClient_CreateMountWithRequest(t *testing.T) {
+	want := service.MountRequest{
+		MountID:             "m1",
+		Reference:           "test/model:latest",
+		CheckDiskQuota:      true,
+		ExcludeModelWeights: true,
+		ExcludeFilePatterns: []string{"*.{bin,pt}"},
+	}
+	got := make(chan service.MountRequest, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/volumes/vol1/mounts", func(w http.ResponseWriter, r *http.Request) {
+		var req service.MountRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		got <- req
+		_, _ = w.Write([]byte("{}"))
+	})
+	client, err := NewHTTPClient("unix://" + setupTestHTTPServer(t, mux))
+	require.NoError(t, err)
+
+	_, err = client.CreateMountWithRequest(context.Background(), "vol1", want)
+	require.NoError(t, err)
+	require.Equal(t, want, <-got)
 }
 
 func TestHTTPClient_CreateMount(t *testing.T) {
