@@ -67,6 +67,7 @@ func TestNodePublishVolumeDynamic_MountsReadOnly(t *testing.T) {
 	volumeDir := svc.cfg.Get().GetVolumeDir("csi-ro")
 	wants := []string{
 		"tmpfs",
+		"--make-private",
 		"--bind|" + filepath.Join(volumeDir, "models"), "remount,bind,ro",
 		"--bind|" + filepath.Join(volumeDir, "csi"), "remount,bind,ro",
 		"remount,ro",
@@ -84,7 +85,7 @@ func TestNodePublishVolumeDynamic_MountsReadOnly(t *testing.T) {
 func TestNodePublishVolumeDynamic_FailedMountIsCleanedUp(t *testing.T) {
 	// The keys must not contain the values, they are part of the temp paths.
 	for name, failOn := range map[string]string{
-		"tmpfs": "size=", "dir": "--bind", "dir flags": "remount,bind,ro", "root flags": "remount,ro", "target": "--rbind",
+		"tmpfs": "size=", "private": "--make-private", "dir": "--bind", "dir flags": "remount,bind,ro", "root flags": "remount,ro", "target": "--rbind",
 	} {
 		t.Run(name, func(t *testing.T) {
 			svc, _ := newNodeService(t)

@@ -80,6 +80,13 @@ func (b *MountBuilder) RemountFSReadOnly() MountPointer {
 	return b
 }
 
+// MakePrivate stops mounts below an existing mount from propagating to its
+// copies and back.
+func (b *MountBuilder) MakePrivate() MountPointer {
+	b.args = append(b.args, "--make-private")
+	return b
+}
+
 func (b *MountBuilder) From(path string) MountPointer {
 	b.args = append(b.args, path)
 	return b

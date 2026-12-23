@@ -52,6 +52,11 @@ func mountDynamicVolume(ctx context.Context, sourceDir, targetPath string) error
 			logger.WithContext(ctx).WithError(err).Errorf("unmount staging dir: %s", stagingDir)
 		}
 	}()
+	// If / is shared, which is the default with systemd, the target would become
+	// a peer of the staging mount and lose its dirs when that gets unmounted.
+	if err := mounter.Mount(ctx, mounter.NewBuilder().MakePrivate().MountPoint(stagingDir)); err != nil {
+		return errors.Wrap(err, "make staging dir private")
+	}
 	if err := os.Chmod(stagingDir, 0755); err != nil {
 		return errors.Wrap(err, "chmod staging dir")
 	}
