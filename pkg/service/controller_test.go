@@ -564,3 +564,23 @@ func TestNewDynamicServerManager(t *testing.T) {
 	require.NotNil(t, mgr)
 }
 
+
+func TestListVolumes_UnreadableDirs(t *testing.T) {
+	svc, tmpDir := newNodeService(t)
+	volumesDir := filepath.Join(tmpDir, "volumes")
+	// models is a file, and status.json is a dir.
+	require.NoError(t, os.MkdirAll(filepath.Join(volumesDir, "csi-a"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(volumesDir, "csi-a", "models"), nil, 0644))
+	resp, err := svc.ListVolumes(context.Background(), &csi.ListVolumesRequest{})
+	require.NoError(t, err)
+	require.Empty(t, resp.GetEntries())
+
+	require.NoError(t, os.MkdirAll(filepath.Join(volumesDir, "pvc-b", "status.json"), 0755))
+	_, err = svc.ListVolumes(context.Background(), &csi.ListVolumesRequest{})
+	require.Equal(t, codes.Internal, grpcStatus.Code(err))
+
+	require.NoError(t, os.RemoveAll(volumesDir))
+	require.NoError(t, os.WriteFile(volumesDir, nil, 0644))
+	_, err = svc.ListVolumes(context.Background(), &csi.ListVolumesRequest{})
+	require.Equal(t, codes.Internal, grpcStatus.Code(err))
+}

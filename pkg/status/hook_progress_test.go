@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	modelspec "github.com/modelpack/model-spec/specs-go/v1"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
@@ -223,4 +225,24 @@ func TestProgress_Summary(t *testing.T) {
 		"100% (10 B / 10 B, 1/1 layers)",
 		(&Progress{Total: 1, Finished: 1, TotalBytes: 10, DownloadedBytes: 20}).Summary(),
 	)
+}
+
+func TestHook_RetriedLayerReplacesItem(t *testing.T) {
+	hook := NewHook(context.Background(), "")
+	desc := func(path string) ocispec.Descriptor {
+		return ocispec.Descriptor{Digest: "sha256:a", Size: 5, Annotations: map[string]string{modelspec.AnnotationFilepath: path}}
+	}
+	manifest := ocispec.Manifest{Layers: []ocispec.Descriptor{desc("b"), desc("a")}}
+	for _, layer := range manifest.Layers {
+		hook.BeforePullLayer(layer, manifest)
+	}
+	hook.BeforePullLayer(desc("b"), manifest)
+	for _, item := range hook.progress {
+		item.StartedAt = time.Unix(0, 0)
+	}
+
+	progress := hook.GetProgress()
+	require.Len(t, progress.Items, 2)
+	require.Equal(t, "/a", progress.Items[0].Path)
+	require.Equal(t, "/b", progress.Items[1].Path)
 }

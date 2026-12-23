@@ -442,3 +442,60 @@ func TestPullGuard(t *testing.T) {
 		require.NoError(t, ctx.Err())
 	})
 }
+
+func TestPullerPull_CanceledWhileRetrying(t *testing.T) {
+	registry := newFakeRegistry(t, modelFile{"a.txt", "aaaa"})
+	p, targetDir := newRegistryPuller(t, registry)
+	fetchRetryDelay = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	registry.blob = func(w http.ResponseWriter, content string, n int) bool {
+		time.AfterFunc(20*time.Millisecond, cancel)
+		return unavailable(w, content, n)
+	}
+	require.ErrorIs(t, p.Pull(ctx, registry.ref(), targetDir, false, []string{"*.excluded"}), context.Canceled)
+}
+
+func TestRecheckPin_Fails(t *testing.T) {
+	registry := newFakeRegistry(t, modelFile{"a.txt", "aaaa"})
+	p, _ := newRegistryPuller(t, registry)
+	pin := "@" + digest.FromString("other").String()
+
+	artifact := NewModelArtifact(nil, "127.0.0.1:1/org/m:v1"+pin, true)
+	require.ErrorContains(t, p.recheckPin(context.Background(), artifact), "fetch manifest")
+
+	fetchRetryDelay = time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, p.recheckPin(ctx, artifact), context.DeadlineExceeded)
+
+	registry.manifest = []byte("not json")
+	artifact.Reference = registry.ref() + pin
+	_, err := p.checkPin(context.Background(), artifact)
+	require.ErrorContains(t, err, "decode manifest")
+
+	artifact.Reference = "INVALID"
+	_, err = p.checkPin(context.Background(), artifact)
+	require.ErrorContains(t, err, "parse reference")
+}
+
+func TestPullerPull_DragonflyRejectsUnsafePath(t *testing.T) {
+	for mode, patterns := range pullModes {
+		t.Run(mode, func(t *testing.T) {
+			registry := newFakeRegistry(t, modelFile{"../evil", "evil"})
+			p, targetDir := newRegistryPuller(t, registry)
+			p.pullCfg.DragonflyEndpoint = "unix:///nonexistent/dfdaemon.sock"
+
+			err := p.Pull(context.Background(), registry.ref(), targetDir, false, patterns)
+			require.ErrorIs(t, err, status.ErrUnsafePath)
+		})
+	}
+}
+
+func TestPullerPull_PartialWithFileListedTwice(t *testing.T) {
+	registry := newFakeRegistry(t, modelFile{"a.txt", "aaaa"}, modelFile{"a.txt", "aaaa"})
+	p, targetDir := newRegistryPuller(t, registry)
+
+	require.NoError(t, p.Pull(context.Background(), registry.ref(), targetDir, false, []string{"*.excluded"}))
+	requireFile(t, filepath.Join(targetDir, "a.txt"), "aaaa")
+	requireProgress(t, p, "100% (4 B / 4 B, 1/1 layers)")
+}

@@ -409,3 +409,15 @@ func TestFilters_Equal(t *testing.T) {
 	require.False(t, Filters{}.Equal(Filters{ExcludeModelWeights: true}))
 	require.False(t, Filters{ExcludeFilePatterns: []string{"a", "!b"}}.Equal(Filters{ExcludeFilePatterns: []string{"!b", "a"}}))
 }
+
+func TestStatusManager_SetFailsWithoutDir(t *testing.T) {
+	sm, err := NewStatusManager()
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0644))
+
+	_, err = sm.Set(filepath.Join(file, "volume", "status.json"), Status{})
+	require.Error(t, err)
+	_, err = sm.Set(filepath.Join(file, "models", "m1", "status.json"), Status{})
+	require.Error(t, err)
+}
