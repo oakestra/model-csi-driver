@@ -28,7 +28,8 @@ func (cfg *Config) watch(path string) {
 				if !ok {
 					return
 				}
-				if (event.Op & (fsnotify.Write | fsnotify.Remove)) != 0 {
+				// Renaming a new file over the config shows up as Create.
+				if (event.Op & (fsnotify.Create | fsnotify.Write | fsnotify.Remove)) != 0 {
 					logger.Logger().Infof("config file changed: %s, event: %s", event.Name, event.Op)
 					cfg.reload(path)
 				}

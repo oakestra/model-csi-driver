@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	oldModelspec "github.com/dragonflyoss/model-spec/specs-go/v1"
@@ -36,15 +35,23 @@ func NewHookManager() *HookManager {
 }
 
 func (hm *HookManager) GetProgress(key string) Progress {
+	progress, _ := hm.LookupProgress(key)
+	return progress
+}
+
+// LookupProgress is GetProgress, but also reports whether a hook exists, so
+// callers can tell "no progress yet" from "not pulled by this process".
+func (hm *HookManager) LookupProgress(key string) (Progress, bool) {
 	hm.mutex.RLock()
-	defer hm.mutex.RUnlock()
-
 	hook, exists := hm.hooks[key]
-	if exists {
-		return hook.GetProgress()
-	}
+	hm.mutex.RUnlock()
 
-	return Progress{}
+	// Sampling reads the disk. Under the lock, one slow volume would hold up
+	// pulls and status reads of all others.
+	if !exists {
+		return Progress{}, false
+	}
+	return hook.GetProgress(), true
 }
 
 func (hm *HookManager) Set(key string, hook *Hook) {
@@ -72,6 +79,27 @@ func (hm *HookManager) DeleteByPrefix(prefix string) {
 	}
 }
 
+// Files with the same content share a digest but are downloaded and written
+// separately, so the digest alone doesn't identify a layer.
+type layerKey struct {
+	digest digest.Digest
+	path   string
+}
+
+func keyOf(desc ocispec.Descriptor) layerKey {
+	return layerKey{digest: desc.Digest, path: LayerFilepath(desc)}
+}
+
+// LayerFilepath returns the annotated path of a layer inside the model, or ""
+// if it has none. The path is chosen by whoever pushed the model.
+func LayerFilepath(desc ocispec.Descriptor) string {
+	if path := desc.Annotations[modelspec.AnnotationFilepath]; path != "" {
+		return path
+	}
+	// Support old annotation for backward compatibility
+	return desc.Annotations[oldModelspec.AnnotationFilepath]
+}
+
 type Hook struct {
 	ctx        context.Context
 	mutex      sync.RWMutex
@@ -79,8 +107,7 @@ type Hook struct {
 	outputDir  string
 	total      int
 	totalBytes int64
-	pulled     atomic.Uint32
-	progress   map[digest.Digest]*ProgressItem
+	progress   map[layerKey]*ProgressItem
 }
 
 // outputDir is where layers get extracted. Leave it empty to skip sampling
@@ -89,12 +116,12 @@ func NewHook(ctx context.Context, outputDir string) *Hook {
 	return &Hook{
 		ctx:       ctx,
 		outputDir: outputDir,
-		progress:  make(map[digest.Digest]*ProgressItem),
+		progress:  make(map[layerKey]*ProgressItem),
 	}
 }
 
 func (h *Hook) getProgressDesc() string {
-	finished := h.pulled.Load()
+	finished := h.countFinished()
 	if h.manifest == nil {
 		return fmt.Sprintf("%d/unknown", finished)
 	}
@@ -104,17 +131,24 @@ func (h *Hook) getProgressDesc() string {
 	return fmt.Sprintf("%d/%d", finished, total)
 }
 
+func (h *Hook) countFinished() int {
+	finished := 0
+	for _, item := range h.progress {
+		if item.FinishedAt != nil {
+			finished++
+		}
+	}
+	return finished
+}
+
 func (h *Hook) getTotal() int {
 	// Prefer using the total set externally (SetTotal) first.
 	if h.total > 0 {
 		return h.total
 	}
 
-	if h.manifest != nil {
-		return len(h.manifest.Layers)
-	}
-
-	return 0
+	total, _ := h.manifestTotals()
+	return total
 }
 
 func (h *Hook) getTotalBytes() int64 {
@@ -122,22 +156,29 @@ func (h *Hook) getTotalBytes() int64 {
 		return h.totalBytes
 	}
 
+	_, totalBytes := h.manifestTotals()
+	return totalBytes
+}
+
+// manifestTotals counts a layer listed twice once, like the items do.
+// Otherwise progress could never reach the total.
+func (h *Hook) manifestTotals() (int, int64) {
 	if h.manifest == nil {
-		return 0
+		return 0, 0
 	}
 
-	// Items are keyed by digest, so count shared blobs once here too.
-	seen := make(map[digest.Digest]bool, len(h.manifest.Layers))
-	var total int64
+	seen := make(map[layerKey]bool, len(h.manifest.Layers))
+	var totalBytes int64
 	for _, layer := range h.manifest.Layers {
-		if seen[layer.Digest] {
+		key := keyOf(layer)
+		if seen[key] {
 			continue
 		}
-		seen[layer.Digest] = true
-		total += layer.Size
+		seen[key] = true
+		totalBytes += layer.Size
 	}
 
-	return total
+	return len(seen), totalBytes
 }
 
 func (h *Hook) SetTotal(total int) {
@@ -155,19 +196,93 @@ func (h *Hook) SetTotalBytes(totalBytes int64) {
 	h.totalBytes = totalBytes
 }
 
+// Reset drops everything recorded so far, for a new attempt from scratch.
+func (h *Hook) Reset() {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	for _, item := range h.progress {
+		endUnfinishedSpan(item)
+	}
+	h.progress = make(map[layerKey]*ProgressItem)
+	h.manifest = nil
+	h.total = 0
+	h.totalBytes = 0
+}
+
+// TrackLayers registers the layers of a pull that doesn't call the layer
+// hooks: modctl's partial fetch only does that with Dragonfly. The items have
+// no span and no pull_layer metric, because the time spent on a single layer
+// isn't known.
+func (h *Hook) TrackLayers(layers []ocispec.Descriptor) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	now := time.Now()
+	h.manifest = &ocispec.Manifest{Layers: layers}
+	for _, layer := range layers {
+		h.progress[keyOf(layer)] = &ProgressItem{
+			Digest:    layer.Digest,
+			Path:      itemPath(layer),
+			Size:      layer.Size,
+			StartedAt: now,
+		}
+	}
+}
+
+// FinishTracked marks all layers from TrackLayers as finished, or as failed
+// if err is set.
+func (h *Hook) FinishTracked(err error) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	now := time.Now()
+	for _, item := range h.progress {
+		if err != nil {
+			item.Error = err.Error()
+			continue
+		}
+		item.FinishedAt = &now
+	}
+}
+
+// Activity returns values that change whenever the pull makes progress. Unlike
+// GetProgress it covers layers without a file path and isn't capped at the
+// layer size.
+func (h *Hook) Activity() (writtenBytes int64, finishedLayers int) {
+	h.mutex.RLock()
+	finishedLayers = h.countFinished()
+	h.mutex.RUnlock()
+
+	return h.WrittenBytes(), finishedLayers
+}
+
+// WrittenBytes returns the size of all files in the output dir.
+func (h *Hook) WrittenBytes() int64 {
+	if h.outputDir == "" {
+		return 0
+	}
+	return dirSize(h.outputDir)
+}
+
+func itemPath(desc ocispec.Descriptor) string {
+	if path := LayerFilepath(desc); path != "" {
+		return "/" + path
+	}
+	return ""
+}
+
+func endUnfinishedSpan(item *ProgressItem) {
+	if item.Span != nil && item.FinishedAt == nil && item.Error == "" {
+		item.Span.End()
+	}
+}
+
 func (h *Hook) BeforePullLayer(desc ocispec.Descriptor, manifest ocispec.Manifest) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	filePath := ""
-	if desc.Annotations != nil {
-		if desc.Annotations[modelspec.AnnotationFilepath] != "" {
-			filePath = fmt.Sprintf("/%s", desc.Annotations[modelspec.AnnotationFilepath])
-		} else if desc.Annotations[oldModelspec.AnnotationFilepath] != "" {
-			// Support old annotation for backward compatibility
-			filePath = fmt.Sprintf("/%s", desc.Annotations[oldModelspec.AnnotationFilepath])
-		}
-	}
+	filePath := itemPath(desc)
 
 	_, span := tracing.Tracer.Start(h.ctx, "PullLayer")
 	span.SetAttributes(attribute.String("digest", desc.Digest.String()))
@@ -176,7 +291,11 @@ func (h *Hook) BeforePullLayer(desc ocispec.Descriptor, manifest ocispec.Manifes
 	span.SetAttributes(attribute.Int64("size", desc.Size))
 
 	h.manifest = &manifest
-	h.progress[desc.Digest] = &ProgressItem{
+	key := keyOf(desc)
+	if previous := h.progress[key]; previous != nil {
+		endUnfinishedSpan(previous)
+	}
+	h.progress[key] = &ProgressItem{
 		Digest:     desc.Digest,
 		Path:       filePath,
 		Size:       desc.Size,
@@ -190,20 +309,21 @@ func (h *Hook) AfterPullLayer(desc ocispec.Descriptor, err error) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	progress := h.progress[desc.Digest]
+	progress := h.progress[keyOf(desc)]
 	if progress == nil {
 		return
 	}
 
 	metrics.NodePullOpObserve("pull_layer", progress.Size, progress.StartedAt, err)
 
-	var finishedAt *time.Time
+	progress.FinishedAt = nil
+	progress.Error = ""
 	if err != nil {
+		progress.Error = err.Error()
 		logger.WithContext(h.ctx).WithError(err).Errorf("failed to pull layer: %s%s (%s)", progress.Digest, progress.Path, h.getProgressDesc())
 	} else {
 		now := time.Now()
-		finishedAt = &now
-		h.pulled.Add(1)
+		progress.FinishedAt = &now
 		duration := time.Since(progress.StartedAt)
 		logger.WithContext(h.ctx).Infof(
 			"pulled layer: %s %s %s %s (%s) %s",
@@ -211,12 +331,9 @@ func (h *Hook) AfterPullLayer(desc ocispec.Descriptor, err error) {
 		)
 	}
 
-	progress.FinishedAt = finishedAt
-	progress.Error = ""
-	if err != nil {
-		progress.Error = err.Error()
+	if progress.Span == nil {
+		return
 	}
-
 	if err != nil {
 		progress.Span.SetStatus(otelCodes.Error, "failed to pull layer")
 		progress.Span.RecordError(err)
@@ -232,6 +349,9 @@ func (h *Hook) snapshot() Progress {
 
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].StartedAt.Equal(items[j].StartedAt) {
+			if items[i].Digest == items[j].Digest {
+				return items[i].Path < items[j].Path
+			}
 			return items[i].Digest < items[j].Digest
 		}
 		return items[i].StartedAt.Before(items[j].StartedAt)

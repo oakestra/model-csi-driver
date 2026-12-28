@@ -1,0 +1,86 @@
+# Sets every optional chart value, rendered by "make lint-chart".
+config:
+  serviceName: model.csi.example.com
+  rootDir: /data/model-csi
+  registryConfigPath: /etc/containerd/certs.d
+  registryAuths:
+    registry.example.com:
+      auth: dXNlcm5hbWU6cGFzc3dvcmQ=
+      serverscheme: http
+  metricsAddr: tcp://$POD_IP:5244
+  externalCSIEndpoint: tcp://0.0.0.0:5243
+  externalCSIAuthorization: 'secret "token": #1'
+  traceEndpoint: http://otel-collector:4318
+  pprofAddr: tcp://localhost:5245
+  features:
+    check_disk_quota: true
+    disk_usage_limit: 10TiB
+  pullConfig:
+    concurrency: 3
+    docker_config_dir: /root/.docker
+    dragonfly_endpoint: unix:////var/run/dragonfly/dfdaemon.sock
+    proxy_url: http://proxy.example.com:3128
+    pull_layer_timeout_in_seconds: 600
+    mirrors:
+      docker.io:
+        - https://harbor.example.com/dockerhub-proxy
+
+image:
+  repository: registry.example.com/model-csi-driver
+  pullPolicy: Always
+  tag: v1.2.3
+
+registrar:
+  image:
+    repository: registry.example.com/csi-node-driver-registrar
+    pullPolicy: Always
+    tag: v2.9.4
+
+env:
+  - name: FOO
+    value: bar
+args:
+  - --log-level=debug
+volumes:
+  - name: extra
+    hostPath:
+      path: /opt/extra
+volumeMounts:
+  - name: extra
+    mountPath: /opt/extra
+
+storageClass:
+  create: false
+  name: custom-class
+
+imagePullSecrets:
+  - name: pull-secret
+nameOverride: csi
+fullnameOverride: custom-csi
+serviceAccount:
+  create: true
+  name: custom-sa
+podAnnotations:
+  example.com/annotation: "true"
+podLabels:
+  example.com/label: "true"
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 2
+hostNetwork: true
+nodeSelector:
+  gpu: "true"
+tolerations:
+  - operator: Exists
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: gpu
+              operator: Exists
+hostAliases:
+  - ip: 10.0.0.1
+    hostnames:
+      - registry.example.com

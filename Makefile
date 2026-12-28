@@ -13,7 +13,7 @@ REVISION=$(shell git rev-parse HEAD)$(shell if ! git diff --no-ext-diff --quiet 
 
 RELEASE_INFO = -X main.revision=${REVISION} -X main.gitVersion=${VERSION} -X main.buildTime=${BUILD_TIMESTAMP}
 
-.PHONY: release test test-coverage test-coverage-ci
+.PHONY: release test test-coverage test-coverage-ci lint-chart
 
 release:
 	@CGO_ENABLED=0 ${PROXY} GOOS=linux GOARCH=${GOARCH} go vet -tags disable_libgit2 $(PACKAGES)
@@ -48,6 +48,16 @@ test-coverage:
 	fi
 	@rm -f ./server.test
 	@echo "Coverage report generated: coverage.out"
+
+# Works on a copy because helm rejects the VERSION placeholder in Chart.yaml.
+lint-chart:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	cp -R charts/model-csi-driver "$$tmp/chart"; \
+	sed 's/"VERSION"/"0.0.0"/' charts/model-csi-driver/Chart.yaml > "$$tmp/chart/Chart.yaml"; \
+	helm lint --strict "$$tmp/chart"; \
+	helm lint --strict "$$tmp/chart" -f test/testdata/values.test.yaml; \
+	helm template test "$$tmp/chart" > /dev/null; \
+	helm template test "$$tmp/chart" -f test/testdata/values.test.yaml > /dev/null
 
 # CI-friendly coverage: no sudo required, excludes pkg/server, uses -coverpkg for
 # cross-package coverage so every package's contribution is reflected in the report.

@@ -17,6 +17,21 @@ import (
 var revision string
 var buildTime string
 
+// gocsi resets the logrus standard logger to this level when it starts.
+const envGoCSILogLevel = "X_CSI_LOG_LEVEL"
+
+func setLogLevel(level string) error {
+	if err := logger.SetLevel(level); err != nil {
+		return err
+	}
+	if os.Getenv(envGoCSILogLevel) == "" {
+		if err := os.Setenv(envGoCSILogLevel, level); err != nil {
+			return errors.Wrapf(err, "set env %s", envGoCSILogLevel)
+		}
+	}
+	return nil
+}
+
 func main() {
 	logger.Logger().SetFormatter(&logrus.TextFormatter{
 		FullTimestamp:   true,
@@ -29,6 +44,9 @@ func main() {
 		Name:    "model-csi-driver",
 		Usage:   "A Kubernetes CSI driver for model image serving",
 		Version: version,
+		Before: func(c *cli.Context) error {
+			return setLogLevel(c.String("log-level"))
+		},
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "log-level", Value: "info", Usage: "Set the logging level [trace, debug, info, warn, error, fatal, panic]"},
 			&cli.StringFlag{

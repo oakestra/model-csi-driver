@@ -9,4 +9,5 @@ RUN make -e GOARCH=${TARGETARCH} release
 
 FROM ubuntu:24.04
 COPY --from=builder /app/model-csi-driver /usr/bin/model-csi-driver
+COPY --from=builder /app/model-csi-cli /usr/bin/model-csi-cli
 ENTRYPOINT ["/usr/bin/model-csi-driver"]

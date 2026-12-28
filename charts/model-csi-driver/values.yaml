@@ -13,10 +13,37 @@ config:
   # When set, it is mounted read-only into the driver and used to find mirrors,
   # e.g. /etc/containerd/certs.d
   registryConfigPath: ""
+  # Registry credentials, stored in a Secret created by the chart.
   registryAuths:
     # registry.example.com:
     #   auth: dXNlcm5hbWU6cGFzc3dvcmQ=
     #   serverscheme: https
+  # Existing Secret in the release namespace to use instead of registryAuths.
+  # It has to hold a Docker config.json, "serverscheme: http" goes into its
+  # "auths" entries for plain HTTP registries.
+  registryAuthsSecret:
+    name: ""
+    # Key within the Secret, the default is the one of
+    # kubernetes.io/dockerconfigjson Secrets.
+    key: .dockerconfigjson
+  # Prometheus metrics listener, off when empty. Keep the literal $POD_IP, the
+  # driver replaces it, e.g. tcp://$POD_IP:5244
+  metricsAddr: ""
+  # TCP listener for CSI calls from outside the node, off when empty,
+  # e.g. tcp://0.0.0.0:5243. Requires externalCSIAuthorization.
+  externalCSIEndpoint: ""
+  # Token that clients of externalCSIEndpoint have to send.
+  externalCSIAuthorization: ""
+  # OpenTelemetry collector endpoint for traces, off when empty.
+  traceEndpoint: ""
+  # Go pprof listener, off when empty. It has no authentication, so keep it on
+  # localhost, e.g. tcp://localhost:5245
+  pprofAddr: ""
+  features: {}
+  #   # Allow volumes to request a disk space check before the pull.
+  #   check_disk_quota: true
+  #   # Maximum size of rootDir. Without it the free disk space is the limit.
+  #   disk_usage_limit: 10TiB
   # pullConfig:
   #   # Number of concurrent downloads.
   #   concurrency: 5
@@ -25,15 +52,19 @@ config:
   #   # Defaults to /root/.docker
   #   docker_config_dir: ""
   #
-  #   # Endpoint of the Dragonfly dfdaemon.
-  #   # e.g. unix:////var/run/dragonfly/dfdaemon.sock
+  #   # Endpoint of the Dragonfly dfdaemon. The directory of the socket is
+  #   # mounted from the host.
+  #   # e.g. unix:///var/run/dragonfly/dfdaemon.sock
   #   dragonfly_endpoint: ""
   #
-  #   # URL of a proxy server to use for pulling images.
+  #   # URL of a proxy server to use for pulling images. Not used to probe
+  #   # mirrors, to inspect manifests or for pulls that exclude files.
   #   proxy_url: ""
   #
-  #   # Timeout in seconds for pulling a single layer.
-  #   pull_layer_timeout_in_seconds: 300
+  #   # Abort a pull when no bytes arrive for this many seconds. This is not a
+  #   # limit on the total download time. When unset, async-mount pulls use 10
+  #   # minutes and other pulls have no limit. Not applied with Dragonfly.
+  #   pull_layer_timeout_in_seconds: 600
   #
   #   # Mirrors tried in order before the registry itself, keyed by registry
   #   # host. The URL path is a repository prefix, e.g. a Harbor proxy cache
@@ -48,9 +79,10 @@ config:
 namespace: model-csi
 
 image:
-  repository: model-csi-driver
+  repository: ghcr.io/oakestra/model-csi-driver
   pullPolicy: IfNotPresent
-  tag: latest
+  # Defaults to the appVersion of the chart.
+  tag: ""
 
 registrar:
   image:
@@ -68,6 +100,17 @@ resources:
     memory: 0
     ephemeral-storage: 0
 
+# Extra environment variables, volumes and mounts of the driver container.
+env: []
+volumes: []
+volumeMounts: []
+
+storageClass:
+  # Only useful with your own controller-mode driver and provisioner. The chart
+  # does not run them and supports inline volumes only.
+  create: true
+  name: model-image
+
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
@@ -78,4 +121,4 @@ podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
-hostAliases: {}
+hostAliases: []

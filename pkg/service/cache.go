@@ -15,14 +15,14 @@ import (
 var CacheScanInterval = 60 * time.Second
 
 const (
-	mountTypePVC = "pvc"
-	mountTypeInline = "inline"
+	mountTypePVC     = "pvc"
+	mountTypeInline  = "inline"
 	mountTypeDynamic = "dynamic"
 )
 
 type CacheManager struct {
 	cfg *config.Config
-	sm *status.StatusManager
+	sm  *status.StatusManager
 }
 
 func (cm *CacheManager) getCacheSize() (int64, error) {
@@ -58,8 +58,8 @@ func (cm *CacheManager) scanModels() error {
 			modelStatus, err := cm.sm.Get(statusPath)
 			if err == nil {
 				mountItems = append(mountItems, metrics.MountItem{
-					Reference:   modelStatus.Reference,
-					Type:        mountTypePVC,
+					Reference:  modelStatus.Reference,
+					Type:       mountTypePVC,
 					VolumeName: volumeName,
 					MountID:    modelStatus.MountID,
 				})
@@ -69,7 +69,7 @@ func (cm *CacheManager) scanModels() error {
 		if isDynamicVolume(volumeName) {
 			modelsDir := cm.cfg.Get().GetModelsDirForDynamic(volumeName)
 			modelDirs, err := os.ReadDir(modelsDir)
-      if err != nil {
+			if err != nil {
 				if os.IsNotExist(err) {
 					// This is potentially an inline model, the status file is expected
 					// to be directly under the volume directory.
@@ -77,8 +77,8 @@ func (cm *CacheManager) scanModels() error {
 					modelStatus, err := cm.sm.Get(statusPath)
 					if err == nil {
 						mountItems = append(mountItems, metrics.MountItem{
-							Reference:   modelStatus.Reference,
-							Type:        mountTypeInline,
+							Reference:  modelStatus.Reference,
+							Type:       mountTypeInline,
 							VolumeName: volumeName,
 							MountID:    modelStatus.MountID,
 						})
@@ -97,10 +97,12 @@ func (cm *CacheManager) scanModels() error {
 				modelStatus, err := cm.sm.Get(statusPath)
 				if err == nil {
 					mountItems = append(mountItems, metrics.MountItem{
-						Reference:   modelStatus.Reference,
-						Type:        mountTypeDynamic,
+						Reference:  modelStatus.Reference,
+						Type:       mountTypeDynamic,
 						VolumeName: volumeName,
-						MountID:    modelStatus.MountID,
+						// Not from the status file: pods could write to it, and
+						// duplicate labels make the whole scrape fail.
+						MountID: modelDir.Name(),
 					})
 					dynamicModels += 1
 				}

@@ -72,7 +72,8 @@ jobs:
       - name: Deploy model-csi-driver chart
         run: |
           sed -i "s/VERSION/0.1.0/g" charts/model-csi-driver/Chart.yaml
-          helm upgrade --install model-csi-driver ./charts/model-csi-driver --namespace model-csi --create-namespace
+          helm upgrade --install model-csi-driver ./charts/model-csi-driver --namespace model-csi --create-namespace \
+            --set image.repository=model-csi-driver --set image.tag=latest
 
       - name: Wait for model-csi-driver pods to be ready
         run: |
@@ -83,6 +84,12 @@ jobs:
           kubectl apply -f test/testdata/pod.test.yaml
           kubectl wait --for=condition=Ready pod/model-csi-driver-test --timeout=120s
           kubectl delete pod model-csi-driver-test
+
+      - name: Run Dynamic Volume Test Pod
+        run: |
+          kubectl apply -f test/testdata/pod.dynamic.test.yaml
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/model-csi-driver-dynamic-test --timeout=120s
+          kubectl delete pod model-csi-driver-dynamic-test
 
       # # Keep for debug purpose
       # - name: Start tmate session

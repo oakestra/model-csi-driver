@@ -19,12 +19,17 @@ spec:
   - Persistent
   - Ephemeral
 
+{{- /* dig instead of plain lookups: with --reuse-values an upgrade from an older
+       chart has no storageClass values, and must not delete the class. */}}
+{{- if dig "storageClass" "create" true .Values.AsMap }}
+
 ---
 
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: model-image
+  name: {{ dig "storageClass" "name" "model-image" .Values.AsMap }}
 provisioner: {{ .Values.config.serviceName }}
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
+{{- end }}

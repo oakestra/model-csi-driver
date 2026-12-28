@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/distribution/reference"
+	"github.com/modelpack/model-csi-driver/pkg/logger"
 	"github.com/pkg/errors"
 )
 
@@ -99,10 +101,13 @@ func NormalizeRegistry(host string) string {
 // any. The upstream registry is not included, callers fall back to the
 // original reference themselves.
 func Endpoints(ref string, mirrors map[string][]string, hostsDir string) (reference.Named, []Endpoint, error) {
-	named, err := reference.ParseDockerRef(ref)
+	// Not ParseDockerRef: it drops the tag of a "name:tag@digest" reference,
+	// and modctl can only pull by tag.
+	named, err := reference.ParseNormalizedNamed(ref)
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "parse reference %s", ref)
 	}
+	named = reference.TagNameOnly(named)
 	registry := reference.Domain(named)
 
 	for host, raws := range mirrors {
@@ -124,8 +129,7 @@ func Endpoints(ref string, mirrors map[string][]string, hostsDir string) (refere
 		return named, nil, nil
 	}
 
-	_, isDigested := named.(reference.Digested)
-	endpoints, err := loadHostsDir(hostsDir, registry, isDigested)
+	endpoints, err := loadHostsDir(hostsDir, registry)
 	if err != nil {
 		return named, nil, err
 	}
@@ -143,27 +147,47 @@ type hostConfig struct {
 	OverridePath bool     `toml:"override_path"`
 }
 
-func loadHostsDir(dir, registry string, isDigested bool) ([]Endpoint, error) {
-	path := filepath.Join(dir, registry, hostsFileName)
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		path = filepath.Join(dir, defaultHostsDir, hostsFileName)
-		data, err = os.ReadFile(path)
+// hostsDirNames lists the directories that may configure registry, in the
+// order containerd looks them up. A port is written as "host_port_" there,
+// because ":" is not allowed in directory names everywhere.
+func hostsDirNames(registry string) []string {
+	names := []string{registry, defaultHostsDir}
+	if idx := strings.LastIndex(registry, ":"); idx > 0 {
+		names = append([]string{registry[:idx] + "_" + registry[idx+1:] + "_"}, names...)
 	}
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, errors.Wrapf(err, "read %s", path)
-	}
-	endpoints, err := parseHostsFile(data, isDigested)
-	if err != nil {
-		return nil, errors.Wrapf(err, "parse %s", path)
-	}
-	return endpoints, nil
+	return names
 }
 
-func parseHostsFile(data []byte, isDigested bool) ([]Endpoint, error) {
+func loadHostsDir(dir, registry string) ([]Endpoint, error) {
+	for _, name := range hostsDirNames(registry) {
+		hostDir := filepath.Join(dir, name)
+		if _, err := os.Stat(hostDir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, errors.Wrapf(err, "stat %s", hostDir)
+		}
+
+		// The first directory wins even without a hosts.toml: one that only
+		// holds certificates means the registry has no mirrors.
+		hostsPath := filepath.Join(hostDir, hostsFileName)
+		data, err := os.ReadFile(hostsPath)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, errors.Wrapf(err, "read %s", hostsPath)
+		}
+		endpoints, err := parseHostsFile(data)
+		if err != nil {
+			return nil, errors.Wrapf(err, "parse %s", hostsPath)
+		}
+		return endpoints, nil
+	}
+	return nil, nil
+}
+
+func parseHostsFile(data []byte) ([]Endpoint, error) {
 	var file hostsFile
 	md, err := toml.Decode(string(data), &file)
 	if err != nil {
@@ -185,40 +209,44 @@ func parseHostsFile(data []byte, isDigested bool) ([]Endpoint, error) {
 	var endpoints []Endpoint
 	for _, server := range order {
 		cfg := file.HostConfigs[server]
-		if !hasCapabilities(cfg.Capabilities, isDigested) {
+		if !hasCapabilities(cfg.Capabilities) {
 			continue
 		}
 		ep, err := hostsEndpoint(server, cfg.OverridePath)
 		if err != nil {
-			return nil, err
+			// containerd may well support this host, so the file is not
+			// broken and the remaining mirrors are still worth trying.
+			logger.Logger().WithError(err).Warnf("skipping unsupported mirror host %q", server)
+			continue
 		}
 		endpoints = append(endpoints, ep)
 	}
 	return endpoints, nil
 }
 
-// hasCapabilities reports whether a host may serve this pull. A tag has to be
-// resolved to a manifest digest first, which a host without "resolve" refuses.
-func hasCapabilities(caps []string, isDigested bool) bool {
-	if caps == nil {
+// hasCapabilities reports whether a host may serve a pull. modctl always
+// resolves the tag, even if the reference also has a digest, and a host
+// without "resolve" must not be asked for that.
+func hasCapabilities(caps []string) bool {
+	if len(caps) == 0 {
 		// containerd's default for a [host] entry is pull, resolve and push.
 		return true
 	}
 	var pull, resolve bool
 	for _, c := range caps {
-		switch c {
+		switch strings.ToLower(c) {
 		case "pull":
 			pull = true
 		case "resolve":
 			resolve = true
 		}
 	}
-	return pull && (resolve || isDigested)
+	return pull && resolve
 }
 
 // hostsEndpoint converts a containerd host entry into an Endpoint. containerd
-// treats the URL path as the API root: "/v2" is appended unless override_path
-// is set. A reference can only address an API root of the form
+// treats the URL path as the API root: "/v2" is appended unless the path
+// already ends in it or override_path is set. A reference can only address an API root of the form
 // "/v2[/<prefix>]", so anything else is rejected instead of silently pulling
 // from the wrong place.
 func hostsEndpoint(server string, overridePath bool) (Endpoint, error) {
@@ -230,8 +258,11 @@ func hostsEndpoint(server string, overridePath bool) (Endpoint, error) {
 		return Endpoint{}, errors.Wrapf(err, "parse host %q", server)
 	}
 
-	apiRoot := strings.TrimSuffix(u.Path, "/")
-	if !overridePath {
+	apiRoot := u.Path
+	if apiRoot != "" {
+		apiRoot = strings.TrimSuffix(path.Clean(apiRoot), "/")
+	}
+	if !overridePath && !strings.HasSuffix(apiRoot, "/v2") {
 		apiRoot += "/v2"
 	}
 	if apiRoot != "/v2" && !strings.HasPrefix(apiRoot, "/v2/") {

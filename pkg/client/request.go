@@ -10,12 +10,15 @@ import (
 )
 
 func (client *HTTPClient) CreateMount(ctx context.Context, volumeName, mountID, reference string, checkDiskQuota bool) (*status.Status, error) {
-	req := service.MountRequest{
+	return client.CreateMountWithRequest(ctx, volumeName, service.MountRequest{
 		MountID:        mountID,
 		Reference:      reference,
 		CheckDiskQuota: checkDiskQuota,
-	}
+	})
+}
 
+// CreateMountWithRequest is like CreateMount, but accepts every mount option.
+func (client *HTTPClient) CreateMountWithRequest(ctx context.Context, volumeName string, req service.MountRequest) (*status.Status, error) {
 	var mountItem status.Status
 	if _, err := client.request(
 		ctx,

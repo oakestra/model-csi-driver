@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -18,6 +19,33 @@ import (
 	"github.com/modelpack/model-csi-driver/pkg/tracing"
 	"github.com/pkg/errors"
 )
+
+// toStatusError keeps the code of an error that carries one, e.g. from the
+// node's response in controller mode. Everything else is Internal.
+func toStatusError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
+// checkPathComponent rejects volume names and mount IDs that would escape
+// their directory below root_dir once they are joined into a path.
+func checkPathComponent(name, value string) error {
+	if value == "" || value == "." || value == ".." || strings.ContainsAny(value, "/\x00") {
+		return status.Errorf(codes.InvalidArgument, "invalid parameter: %s: %q", name, value)
+	}
+	return nil
+}
+
+// checkVolumeHandle is for IDs that come from kubelet. Volume handles of static
+// PVs are free text, so a slash is fine as long as the path stays inside.
+func checkVolumeHandle(name, value string) error {
+	if !filepath.IsLocal(value) || filepath.Clean(value) == "." || strings.Contains(value, "\x00") {
+		return status.Errorf(codes.InvalidArgument, "invalid parameter: %s: %q", name, value)
+	}
+	return nil
+}
 
 func (s *Service) CreateVolume(
 	ctx context.Context,
@@ -90,7 +118,7 @@ func (s *Service) DeleteVolume(
 		span.SetStatus(otelCodes.Error, "failed to delete volume")
 		span.RecordError(err)
 		logger.WithContext(ctx).WithError(err).Errorf("failed to delete volume")
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, toStatusError(err)
 	} else {
 		logger.WithContext(ctx).Infof("deleted volume")
 	}
@@ -180,7 +208,7 @@ func (s *Service) ListVolumes(
 
 	if err != nil {
 		logger.WithContext(ctx).WithError(err).Errorf("failed to list volumes")
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, toStatusError(err)
 	} else {
 		logger.WithContext(ctx).Infof("listed volumes")
 	}

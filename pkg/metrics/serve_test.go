@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -35,6 +36,25 @@ func TestGetAddrByEnv_NoPlaceholder(t *testing.T) {
 	require.Equal(t, "tcp://127.0.0.1:9090", addr)
 }
 
+func TestGetAddrByEnv_IPv6PodIP(t *testing.T) {
+	t.Setenv(EnvPodIP, "fd00::1")
+	require.Equal(t, "tcp://[fd00::1]:5244", GetAddrByEnv("tcp://$POD_IP:5244", false))
+	require.Equal(t, "tcp://[fd00::1]:5244", GetAddrByEnv("tcp://[$POD_IP]:5244", false))
+	require.Equal(t, "tcp://127.0.0.1:5244", GetAddrByEnv("tcp://[$POD_IP]:5244", true))
+}
+
+func TestListenAddrs(t *testing.T) {
+	t.Setenv(EnvPodIP, "")
+	require.Equal(t, []string{"tcp://0.0.0.0:5244"}, ListenAddrs("tcp://$POD_IP:5244"))
+
+	t.Setenv(EnvPodIP, "10.0.0.1")
+	require.Equal(t, []string{"tcp://10.0.0.1:5244", "tcp://127.0.0.1:5244"}, ListenAddrs("tcp://$POD_IP:5244"))
+	require.Equal(t, []string{"tcp://0.0.0.0:5244"}, ListenAddrs("tcp://0.0.0.0:5244"))
+
+	t.Setenv(EnvPodIP, "127.0.0.1")
+	require.Equal(t, []string{"tcp://127.0.0.1:5244"}, ListenAddrs("tcp://$POD_IP:5244"))
+}
+
 // ─── NewServer ────────────────────────────────────────────────────────────────
 
 func TestNewServer_EmptyAddr(t *testing.T) {
@@ -52,6 +72,17 @@ func TestNewServer_ValidAddr(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	close(stop)
 	time.Sleep(50 * time.Millisecond)
+}
+
+func TestNewServer_IPv6(t *testing.T) {
+	if ln, err := net.Listen("tcp", "[::1]:0"); err != nil {
+		t.Skip("no IPv6 loopback")
+	} else {
+		_ = ln.Close()
+	}
+	srv, err := NewServer("tcp://[::1]:0")
+	require.NoError(t, err)
+	require.NoError(t, srv.listener.Close())
 }
 
 func TestNewServer_InvalidPort(t *testing.T) {
@@ -89,6 +120,20 @@ func TestMountItemCollector_SetAndCollect(t *testing.T) {
 		mets = append(mets, m)
 	}
 	require.Len(t, mets, 2)
+}
+
+func TestMountItemCollector_SkipsInvalidLabels(t *testing.T) {
+	c := NewMountItemCollector()
+	c.Set([]MountItem{
+		{Reference: "reg/model:v1", Type: "dynamic", VolumeName: "csi-vol", MountID: "\xff"},
+		{Reference: "reg/model:v1", Type: "dynamic", VolumeName: "csi-vol", MountID: "mount-1"},
+	})
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, mfs, 1)
+	require.Len(t, mfs[0].Metric, 1)
 }
 
 func TestMountItemCollector_Empty(t *testing.T) {

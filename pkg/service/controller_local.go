@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/modelpack/model-csi-driver/pkg/logger"
@@ -39,6 +40,14 @@ func (s *Service) localCreateVolume(ctx context.Context, req *csi.CreateVolumeRe
 
 	if volumeName == "" {
 		return nil, isStaticVolume, status.Error(codes.InvalidArgument, "missing required parameter: volumeName")
+	}
+	if err := checkPathComponent("volumeName", volumeName); err != nil {
+		return nil, isStaticVolume, err
+	}
+	if !isStaticVolume {
+		if err := checkPathComponent(s.cfg.Get().ParameterKeyMountID(), mountID); err != nil {
+			return nil, isStaticVolume, err
+		}
 	}
 
 	if modelType == "" {
@@ -125,6 +134,9 @@ func (s *Service) localCreateVolume(ctx context.Context, req *csi.CreateVolumeRe
 		if errors.Is(err, syscall.ENOSPC) {
 			return nil, isStaticVolume, status.Error(codes.ResourceExhausted, errors.Wrap(err, "pull model for dynamic volume").Error())
 		}
+		if errors.Is(err, ErrConflict) {
+			return nil, isStaticVolume, status.Error(codes.AlreadyExists, errors.Wrap(err, "pull model for dynamic volume").Error())
+		}
 		return nil, isStaticVolume, status.Error(codes.Internal, errors.Wrap(err, "pull model for dynamic volume").Error())
 	}
 	span.End()
@@ -148,6 +160,11 @@ func (s *Service) localDeleteVolume(ctx context.Context, req *csi.DeleteVolumeRe
 
 	volumeIDs := strings.Split(volumeID, "/")
 	isStaticVolume := len(volumeIDs) == 1
+	for _, part := range volumeIDs {
+		if err := checkPathComponent("volumeID", part); err != nil {
+			return nil, isStaticVolume, err
+		}
+	}
 
 	parentSpan := trace.SpanFromContext(ctx)
 	parentSpan.SetAttributes(attribute.Bool("static_volume", isStaticVolume))
@@ -168,6 +185,12 @@ func (s *Service) localDeleteVolume(ctx context.Context, req *csi.DeleteVolumeRe
 		mountID := volumeIDs[1]
 		parentSpan.SetAttributes(attribute.String("volume_name", volumeName))
 		parentSpan.SetAttributes(attribute.String("mount_id", mountID))
+		// Pods could write to volumes mounted by older driver versions, and
+		// following a symlink here would delete files outside the volume.
+		modelsDir := s.cfg.Get().GetModelsDirForDynamic(volumeName)
+		if stat, err := os.Lstat(modelsDir); err == nil && !stat.IsDir() {
+			return nil, isStaticVolume, status.Errorf(codes.FailedPrecondition, "not a directory: %s", modelsDir)
+		}
 		err := s.worker.DeleteModel(ctx, isStaticVolume, volumeName, mountID)
 		if err != nil {
 			span.SetStatus(otelCodes.Error, "failed to delete model")
@@ -180,69 +203,113 @@ func (s *Service) localDeleteVolume(ctx context.Context, req *csi.DeleteVolumeRe
 	return nil, isStaticVolume, status.Error(codes.InvalidArgument, "invalid volumeId format")
 }
 
-// nolint
-func (s *Service) localListVolumes(
-	ctx context.Context,
-	req *csi.ListVolumesRequest) (
-	*csi.ListVolumesResponse, error) {
+// listCandidate is a volume or dynamic mount that localListVolumes may return.
+type listCandidate struct {
+	volumeID   string
+	statusPath string
+}
+
+// listCandidates returns everything with a status file, in a stable order.
+// IDs come from the directory names, because pods could write to the status
+// files of dynamic mounts.
+func (s *Service) listCandidates(ctx context.Context) ([]listCandidate, error) {
 	volumesDir := s.cfg.Get().GetVolumesDir()
-
-	getEntryByVolumeName := func(volumeName string) (*csi.ListVolumesResponse_Entry, error) {
-		statusPath := filepath.Join(volumesDir, volumeName, "status.json")
-		modelStatus, err := s.sm.Get(statusPath)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-			logger.WithContext(ctx).WithError(err).Errorf("failed to get volume status")
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		progress := s.worker.sm.HookManager.GetProgress(statusPath)
-		progressStr, err := progress.String()
-		if err != nil {
-			logger.WithContext(ctx).WithError(err).Errorf("failed to marshal progress")
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		return &csi.ListVolumesResponse_Entry{
-			Volume: &csi.Volume{
-				VolumeId: modelStatus.VolumeName,
-				VolumeContext: map[string]string{
-					s.cfg.Get().ParameterKeyReference():      modelStatus.Reference,
-					s.cfg.Get().ParameterKeyStatusState():    modelStatus.State,
-					s.cfg.Get().ParameterKeyStatusProgress(): progressStr,
-				},
-			},
-		}, nil
-	}
-
 	volumeDirEntries, err := os.ReadDir(volumesDir)
 	if errors.Is(err, os.ErrNotExist) {
 		// The dir appears with the first volume, so a fresh node has nothing to list.
-		return &csi.ListVolumesResponse{Entries: []*csi.ListVolumesResponse_Entry{}}, nil
+		return nil, nil
 	}
 	if err != nil {
-		logger.WithContext(ctx).WithError(err).Errorf("failed to read volumes dir")
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, errors.Wrap(err, "read volumes dir")
 	}
 
-	entries := []*csi.ListVolumesResponse_Entry{}
+	candidates := []listCandidate{}
+	add := func(volumeID, statusPath string) {
+		// gRPC can't transport strings that are not valid UTF-8.
+		if _, err := os.Stat(statusPath); err == nil && utf8.ValidString(volumeID) {
+			candidates = append(candidates, listCandidate{volumeID: volumeID, statusPath: statusPath})
+		}
+	}
 	for _, entry := range volumeDirEntries {
 		if !entry.IsDir() {
 			continue
 		}
 		volumeName := entry.Name()
-		entry, err := getEntryByVolumeName(volumeName)
+		modelsDir := s.cfg.Get().GetModelsDirForDynamic(volumeName)
+		mountDirEntries, err := os.ReadDir(modelsDir)
+		if errors.Is(err, os.ErrNotExist) {
+			add(volumeName, filepath.Join(volumesDir, volumeName, "status.json"))
+			continue
+		}
+		if err != nil {
+			logger.WithContext(ctx).WithError(err).Warnf("failed to read models dir of volume: %s", volumeName)
+			continue
+		}
+		// The status file at the root of a dynamic volume only has its name.
+		for _, mountEntry := range mountDirEntries {
+			if mountEntry.IsDir() {
+				add(volumeName+"/"+mountEntry.Name(), filepath.Join(modelsDir, mountEntry.Name(), "status.json"))
+			}
+		}
+	}
+	return candidates, nil
+}
+
+func (s *Service) localListVolumes(
+	ctx context.Context,
+	req *csi.ListVolumesRequest) (
+	*csi.ListVolumesResponse, error) {
+	maxEntries := int(req.GetMaxEntries())
+	if maxEntries < 0 {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid parameter: max_entries: %d", maxEntries)
+	}
+
+	candidates, err := s.listCandidates(ctx)
+	if err != nil {
+		logger.WithContext(ctx).WithError(err).Errorf("failed to list volume dirs")
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	next := 0
+	if token := req.GetStartingToken(); token != "" {
+		next, err = strconv.Atoi(token)
+		if err != nil || next < 0 || next > len(candidates) {
+			// The CSI spec wants Aborted here, the caller then starts over.
+			return nil, status.Errorf(codes.Aborted, "invalid parameter: starting_token: %q", token)
+		}
+	}
+
+	entries := []*csi.ListVolumesResponse_Entry{}
+	for ; next < len(candidates) && (maxEntries == 0 || len(entries) < maxEntries); next++ {
+		candidate := candidates[next]
+		modelStatus, err := s.sm.Get(candidate.statusPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			logger.WithContext(ctx).WithError(err).Errorf("failed to get entry for volume: %s", volumeName)
-			return nil, err
+			logger.WithContext(ctx).WithError(err).Errorf("failed to get status of volume: %s", candidate.volumeID)
+			return nil, status.Error(codes.Internal, err.Error())
 		}
-		entries = append(entries, entry)
+		progress, err := modelStatus.Progress.String()
+		if err != nil {
+			logger.WithContext(ctx).WithError(err).Errorf("failed to marshal progress")
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		entries = append(entries, &csi.ListVolumesResponse_Entry{
+			Volume: &csi.Volume{
+				VolumeId: candidate.volumeID,
+				VolumeContext: map[string]string{
+					s.cfg.Get().ParameterKeyReference():      modelStatus.Reference,
+					s.cfg.Get().ParameterKeyStatusState():    modelStatus.State,
+					s.cfg.Get().ParameterKeyStatusProgress(): progress,
+				},
+			},
+		})
 	}
 
-	return &csi.ListVolumesResponse{
-		Entries: entries,
-	}, nil
+	resp := &csi.ListVolumesResponse{Entries: entries}
+	if next < len(candidates) {
+		resp.NextToken = strconv.Itoa(next)
+	}
+	return resp, nil
 }

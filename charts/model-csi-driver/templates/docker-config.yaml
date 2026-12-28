@@ -1,10 +1,17 @@
+{{- if (.Values.config.registryAuthsSecret).name }}
+{{- if .Values.config.registryAuths }}
+{{- fail "config.registryAuths and config.registryAuthsSecret.name are mutually exclusive" }}
+{{- end }}
+{{- else }}
 apiVersion: v1
-kind: ConfigMap
+kind: Secret
 metadata:
   name: {{ include "model-csi-driver.fullname" . }}-docker-config
   namespace: {{ .Release.Namespace }}
-data:
+type: Opaque
+stringData:
   config.json: |
     {
       "auths": {{ toJson .Values.config.registryAuths }}
     }
+{{- end }}

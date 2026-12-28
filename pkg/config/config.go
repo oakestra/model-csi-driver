@@ -60,12 +60,20 @@ type Features struct {
 	DiskUsageLimit HumanizeSize `yaml:"disk_usage_limit"`
 }
 
+// MinPullLayerTimeoutInSeconds is above the 60s that modctl waits at most
+// between two attempts at a layer. No data arrives during that time either.
+const MinPullLayerTimeoutInSeconds = 90
+
 type PullConfig struct {
-	DockerConfigDir           string `yaml:"docker_config_dir"`
-	ProxyURL                  string `yaml:"proxy_url"`
-	DragonflyEndpoint         string `yaml:"dragonfly_endpoint"`
-	Concurrency               uint   `yaml:"concurrency"`
-	PullLayerTimeoutInSeconds uint   `yaml:"pull_layer_timeout_in_seconds"`
+	DockerConfigDir   string `yaml:"docker_config_dir"`
+	ProxyURL          string `yaml:"proxy_url"`
+	DragonflyEndpoint string `yaml:"dragonfly_endpoint"`
+	Concurrency       uint   `yaml:"concurrency"`
+	// PullLayerTimeoutInSeconds aborts a pull when no data arrives for this
+	// long. It does not limit how long a layer may take in total. With 0, only
+	// async-mount pulls are watched, using a default of 10 minutes. It has no
+	// effect with DragonflyEndpoint.
+	PullLayerTimeoutInSeconds uint `yaml:"pull_layer_timeout_in_seconds"`
 	// Mirrors maps a registry host (e.g. docker.io) to endpoints tried in
 	// order before the registry itself, e.g. https://harbor.example.com/proxy.
 	Mirrors map[string][]string `yaml:"mirrors"`
@@ -178,6 +186,11 @@ func parse(path string) (*RawConfig, error) {
 		return nil, errors.Wrap(err, "unmarshal config file")
 	}
 
+	// Only warn, existing configs with a typo must still load.
+	if err := yaml.UnmarshalStrict(data, &RawConfig{}); err != nil {
+		logger.Logger().WithError(err).Warnf("config file %s has unknown or duplicate keys", path)
+	}
+
 	if cfg.ServiceName == "" {
 		return nil, errors.New("service_name is required")
 	}
@@ -234,6 +247,19 @@ func parse(path string) (*RawConfig, error) {
 
 		if err := validateMirrors(cfg.PullConfig.Mirrors); err != nil {
 			return nil, err
+		}
+
+		if dir := cfg.PullConfig.RegistryConfigPath; dir != "" {
+			if _, err := os.Stat(dir); err != nil {
+				logger.Logger().WithError(err).Warnf("pull_config.registry_config_path is not usable, no mirrors are read from it: %s", dir)
+			}
+		}
+
+		if timeout := cfg.PullConfig.PullLayerTimeoutInSeconds; timeout > 0 && timeout < MinPullLayerTimeoutInSeconds {
+			logger.Logger().Warnf(
+				"pull_config.pull_layer_timeout_in_seconds is too low: %d, using %d", timeout, MinPullLayerTimeoutInSeconds,
+			)
+			cfg.PullConfig.PullLayerTimeoutInSeconds = MinPullLayerTimeoutInSeconds
 		}
 
 		if cfg.PullConfig.Concurrency == 0 {

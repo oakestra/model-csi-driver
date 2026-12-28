@@ -131,14 +131,7 @@ func testStaticVolume(t *testing.T, ctx context.Context, cfg *config.Config, ser
 	controllerClient, err := client.NewGRPCClient(cfg, cfg.Get().ExternalCSIEndpoint)
 	require.NoError(t, err)
 
-	// create volume
-	resp1, err := controllerClient.CreateVolume(ctx, volumeName, map[string]string{
-		cfg.Get().ParameterKeyType():      "image",
-		cfg.Get().ParameterKeyReference(): testImage,
-	})
-	require.NoError(t, err)
-
-	// create again with timeout, the volume should be cleaned up
+	// create with timeout, the volume should be cleaned up
 	if withTimeout {
 		ctx, cancel := context.WithTimeout(ctx, time.Second*1)
 		defer cancel()
@@ -152,6 +145,13 @@ func testStaticVolume(t *testing.T, ctx context.Context, cfg *config.Config, ser
 		require.True(t, os.IsNotExist(err), cfg.Get().GetVolumeDir(volumeName))
 		return
 	}
+
+	// create volume
+	resp1, err := controllerClient.CreateVolume(ctx, volumeName, map[string]string{
+		cfg.Get().ParameterKeyType():      "image",
+		cfg.Get().ParameterKeyReference(): testImage,
+	})
+	require.NoError(t, err)
 
 	// check if the volume is created
 	statusPath := filepath.Join(cfg.Get().RootDir, "volumes", volumeName, "status.json")
@@ -280,15 +280,9 @@ func testDynamicVolume(t *testing.T, ctx context.Context, cfg *config.Config, se
 	require.Nil(t, resp)
 	require.Error(t, err)
 
-	// create a dynamic mount
 	mountID := volumeName + "-mount-1"
-	resp, err = dynamicHTTPClient.CreateMount(ctx, volumeName, mountID, testImage, false)
-	require.NoError(t, err)
-	require.Equal(t, mountID, resp.MountID)
-	require.Equal(t, testImage, resp.Reference)
-	require.Equal(t, status.StatePullSucceeded, resp.State)
 
-	// create again with timeout, the mount should be cleaned up
+	// create with timeout, the mount should be cleaned up
 	if withTimeout {
 		ctx, cancel := context.WithTimeout(ctx, time.Second*1)
 		defer cancel()
@@ -299,6 +293,13 @@ func testDynamicVolume(t *testing.T, ctx context.Context, cfg *config.Config, se
 		require.True(t, os.IsNotExist(err))
 		return
 	}
+
+	// create a dynamic mount
+	resp, err = dynamicHTTPClient.CreateMount(ctx, volumeName, mountID, testImage, false)
+	require.NoError(t, err)
+	require.Equal(t, mountID, resp.MountID)
+	require.Equal(t, testImage, resp.Reference)
+	require.Equal(t, status.StatePullSucceeded, resp.State)
 
 	// get the dynamic mount
 	resp, err = dynamicHTTPClient.GetMount(ctx, volumeName, mountID)
@@ -358,6 +359,7 @@ func testDynamicVolume(t *testing.T, ctx context.Context, cfg *config.Config, se
 	require.NoError(t, err)
 	for idx := range mounts {
 		mounts[idx].Progress = status.Progress{}
+		mounts[idx].Filters = nil
 	}
 	require.Equal(t, []status.Status{
 		{
@@ -400,6 +402,7 @@ func testDynamicVolume(t *testing.T, ctx context.Context, cfg *config.Config, se
 	require.NoError(t, err)
 	for idx := range mounts {
 		mounts[idx].Progress = status.Progress{}
+		mounts[idx].Filters = nil
 	}
 	require.Equal(t, []status.Status{
 		{
